@@ -52,7 +52,7 @@ data/
 | :--- | :--- | :---: | :--- |
 | `fineweb_edu_200m` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ~300 MB | `streaming=True`，截断至 ~200M 英文 tokens |
 | `finedna_mid_1_5b` | `HuggingFaceBio/FineDNA` (`mid_*` DNA 子集) | ~2.0 GB | 自动发现 DNA `mid_*` 配置，`streaming=True` 截断至 ~1.5B DNA tokens（6-mer 折算约 9B bp） |
-| `qwen4_35b_a3b_fp8` | `Qwen/Qwen4-35B-A3B-FP8` | ~60 GB | `snapshot_download` 多线程断点续传 |
+| `qwen4_35b_a3b_fp8` | `Qwen/Qwen4-35B-A3B-FP8`（55 文件） | **56.07 GB** | 优先走 **ModelScope**（国内阿里云 OSS 直连，省代理流量、支持 Range 断点续传与精确字节校验），失败自动无缝回退 Hugging Face `snapshot_download`（可用 `QWEN_SOURCE=hf` 强制走 HF） |
 
 ### Phase 1（~12 GB）
 | Task ID | 资产标识 / 地址 | 体积 | 说明 |

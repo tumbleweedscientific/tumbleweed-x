@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import logging
@@ -25,7 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 def _sanitize_runtime_env() -> list[str]:
@@ -140,6 +141,129 @@ def download_hf_model(
         ignore_patterns=ignore_patterns,
         max_workers=max_workers,
     )
+
+
+def download_modelscope_model(
+    repo_id: str,
+    local_dir: Path,
+    revision: str = "master",
+    max_workers: int = 6,
+) -> None:
+    """
+    Download a ModelScope model repo directly via its REST manifest + Alibaba Cloud OSS CDN
+    with HTTP Range resume, exact-size verification, and multi-worker concurrency.
+    Zero extra SDK dependencies (no conflict with datasets>=5 / huggingface-hub>=2).
+    """
+    local_dir.mkdir(parents=True, exist_ok=True)
+    api_url = f"https://modelscope.cn/api/v1/models/{repo_id}/repo/files"
+    LOG.info("Fetching ModelScope file manifest: %s (revision=%s)", repo_id, revision)
+
+    resp = None
+    last_err: Exception | None = None
+    for attempt in range(1, 5):
+        try:
+            resp = requests.get(api_url, params={"Recursive": "True", "Revision": revision}, timeout=(20, 40))
+            resp.raise_for_status()
+            break
+        except Exception as exc:
+            last_err = exc
+            time.sleep(min(20, 2**attempt))
+    if resp is None:
+        raise RuntimeError(f"Failed to fetch ModelScope manifest for {repo_id}: {last_err}")
+
+    files = [f for f in resp.json().get("Data", {}).get("Files", []) if f.get("Type") == "blob"]
+    if not files:
+        raise RuntimeError(f"ModelScope manifest returned 0 files for {repo_id}")
+
+    total_bytes = sum(int(f.get("Size", 0)) for f in files)
+    LOG.info("ModelScope %s: %d files, %.2f GB total -> %s", repo_id, len(files), total_bytes / (1024**3), local_dir)
+
+    pending: list[tuple[str, int]] = []
+    already_bytes = 0
+    for f in files:
+        rel = f["Path"]
+        expected = int(f.get("Size", 0))
+        dest = local_dir / rel
+        if dest.exists() and (expected == 0 or dest.stat().st_size == expected):
+            already_bytes += expected
+        else:
+            pending.append((rel, expected))
+
+    LOG.info(
+        "ModelScope %s: %d/%d files already complete (%.2f GB), %d remaining",
+        repo_id,
+        len(files) - len(pending),
+        len(files),
+        already_bytes / (1024**3),
+        len(pending),
+    )
+    if not pending:
+        return
+
+    # Sort smallest config files first, then safetensors shards in order
+    pending.sort(key=lambda x: (x[1] > 10 * 1024 * 1024, x[0]))
+
+    def _download_one(item: tuple[str, int]) -> None:
+        rel, expected = item
+        dest = local_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        url = f"https://modelscope.cn/models/{repo_id}/resolve/{revision}/{quote(rel, safe='/')}"
+
+        last_file_err: Exception | None = None
+        for attempt in range(1, 7):
+            try:
+                existing = part.stat().st_size if part.exists() else 0
+                if expected > 0 and existing > expected:
+                    part.unlink(missing_ok=True)
+                    existing = 0
+                headers = {"User-Agent": "tumbleweed-x-downloader/1.0"}
+                if existing > 0:
+                    headers["Range"] = f"bytes={existing}-"
+
+                with requests.get(url, headers=headers, stream=True, timeout=(30, 120)) as r:
+                    if r.status_code == 416 and expected > 0 and existing == expected:
+                        part.replace(dest)
+                        return
+                    r.raise_for_status()
+                    if r.status_code == 200 and existing > 0:
+                        existing = 0
+                        mode = "wb"
+                    else:
+                        mode = "ab" if existing > 0 else "wb"
+
+                    with open(part, mode) as fp:
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                fp.write(chunk)
+
+                final_sz = part.stat().st_size
+                if expected > 0 and final_sz != expected:
+                    raise IOError(f"Size mismatch for {rel}: got {final_sz}, expected {expected}")
+                part.replace(dest)
+                LOG.info("  [ModelScope OK] %s (%.2f MB)", rel, final_sz / (1024 * 1024))
+                return
+            except Exception as exc:
+                last_file_err = exc
+                wait = min(30, 2**attempt)
+                LOG.warning("  [ModelScope retry %d/6] %s: %s (sleep %ds)", attempt, rel, exc, wait)
+                time.sleep(wait)
+
+        raise RuntimeError(f"ModelScope failed for {rel}: {last_file_err}")
+
+    failures: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_map = {pool.submit(_download_one, item): item[0] for item in pending}
+        for fut in concurrent.futures.as_completed(fut_map):
+            rel = fut_map[fut]
+            try:
+                fut.result()
+            except Exception as exc:
+                LOG.error("ModelScope file failed: %s -> %s", rel, exc)
+                failures.append(f"{rel}: {exc}")
+
+    if failures:
+        raise RuntimeError(f"ModelScope incomplete ({len(failures)} failed): {failures[:3]}")
 
 
 def download_hf_dataset_full(
@@ -426,9 +550,23 @@ def task_finedna_mid_1_5b(data_dir: Path) -> None:
 
 
 def task_qwen4_35b_a3b_fp8(data_dir: Path) -> None:
+    local_dir = data_dir / "models" / "base" / "Qwen4-35B-A3B-FP8"
+    source = os.environ.get("QWEN_SOURCE", "modelscope").lower()
+    if source == "modelscope":
+        try:
+            LOG.info("Trying ModelScope primary source for Qwen/Qwen4-35B-A3B-FP8 (auto-fallback to HF on failure)")
+            download_modelscope_model(
+                repo_id="Qwen/Qwen4-35B-A3B-FP8",
+                local_dir=local_dir,
+                max_workers=6,
+            )
+            return
+        except Exception as exc:
+            LOG.warning("ModelScope failed (%s); falling back to Hugging Face snapshot_download...", exc)
+
     download_hf_model(
         repo_id="Qwen/Qwen4-35B-A3B-FP8",
-        local_dir=data_dir / "models" / "base" / "Qwen4-35B-A3B-FP8",
+        local_dir=local_dir,
         max_workers=8,
     )
 
