@@ -54,6 +54,7 @@ flowchart LR
 | [docs/02-roadmap-and-phases.md](docs/02-roadmap-and-phases.md) | **Phase 0 → Phase 4 全流程执行计划**：每阶段任务清单、验收门禁、所需数据、预期算力与关键注意事项 |
 | [docs/03-data-and-evaluation.md](docs/03-data-and-evaluation.md) | DNA / AA / 小分子单模态数据集、跨模态中心法则与药理学桥接数据集、全维度评测基准与防遗忘红线 |
 | [docs/04-compute-budget-and-ops.md](docs/04-compute-budget-and-ops.md) | Colab Compute Credit（Phase 0–1）与 Modal H200/B200（Phase 1–4）精准成本模型、三档总预算与容灾运维规范 |
+| [docs/05-assets-manifest.md](docs/05-assets-manifest.md) | 经过核验的 Phase 0 / Phase 1 模型与数据集精确 HF ID 清单、分片防爆盘策略与 `tmux` 自动下载脚本说明 |
 
 ---
 

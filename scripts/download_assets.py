@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""
+Tumbleweed-X Phase 0 & Phase 1 Resumable Asset Downloader.
+
+Features:
+- Strict streaming truncation for giant pretraining corpora (FineDNA mid_*, FineWeb-Edu)
+- Resumable Hugging Face snapshot_download (with hf_transfer / xet when available)
+- Resumable HTTP Range downloads for UniProt, ClinVar, PharmGKB/ClinPGx
+- Isolated PyTDC subprocess download to avoid dependency conflicts
+- Per-task `.done` markers & fault isolation so re-running retries only failed items
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+# Enable fast HF transfer only if package is installed (respecting user overrides)
+if importlib.util.find_spec("hf_transfer") is not None:
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import requests
+from datasets import get_dataset_config_names, load_dataset
+from huggingface_hub import snapshot_download
+from tqdm import tqdm
+
+
+LOG = logging.getLogger("tumbleweed.download")
+
+
+@dataclass
+class TaskSpec:
+    task_id: str
+    phase: str  # "phase0" | "phase1"
+    description: str
+    fn: Callable[[Path], None]
+
+
+def setup_logging(log_file: Path) -> None:
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("[%(asctime)s] %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+
+    fh = logging.FileHandler(log_file, encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+
+
+def done_marker(data_dir: Path, task_id: str) -> Path:
+    d = data_dir / ".state"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{task_id}.done"
+
+
+def mark_done(data_dir: Path, task_id: str, meta: dict | None = None) -> None:
+    payload = {"task_id": task_id, "completed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if meta:
+        payload.update(meta)
+    done_marker(data_dir, task_id).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def download_hf_model(
+    repo_id: str,
+    local_dir: Path,
+    allow_patterns: list[str] | None = None,
+    ignore_patterns: list[str] | None = None,
+    max_workers: int = 8,
+) -> None:
+    local_dir.mkdir(parents=True, exist_ok=True)
+    LOG.info("Downloading HF model %s -> %s", repo_id, local_dir)
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=str(local_dir),
+        allow_patterns=allow_patterns,
+        ignore_patterns=ignore_patterns,
+        max_workers=max_workers,
+    )
+
+
+def download_hf_dataset_full(
+    repo_id: str,
+    local_dir: Path,
+    config_name: str | None = None,
+    splits: list[str] | None = None,
+) -> None:
+    local_dir.mkdir(parents=True, exist_ok=True)
+    LOG.info("Downloading HF dataset %s (config=%s) -> %s", repo_id, config_name, local_dir)
+    try:
+        if config_name is not None:
+            ds_obj = load_dataset(repo_id, config_name)
+        else:
+            ds_obj = load_dataset(repo_id)
+    except Exception as exc:
+        if config_name is None and "Dataset scripts are no longer supported" in str(exc):
+            LOG.warning("Dataset %s uses legacy script; falling back to snapshot_download.", repo_id)
+            snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=str(local_dir), max_workers=6)
+            return
+        raise
+
+    if hasattr(ds_obj, "keys"):
+        target_splits = splits if splits else list(ds_obj.keys())
+        for split in target_splits:
+            if split not in ds_obj:
+                continue
+            out_path = local_dir / f"{split}.parquet"
+            LOG.info("  Writing split=%s (%d rows) -> %s", split, len(ds_obj[split]), out_path)
+            ds_obj[split].to_parquet(str(out_path))
+    else:
+        out_path = local_dir / "train.parquet"
+        LOG.info("  Writing single split (%d rows) -> %s", len(ds_obj), out_path)
+        ds_obj.to_parquet(str(out_path))
+
+
+def _extract_text_for_length(row: dict) -> str:
+    for key in ("text", "sequence", "dna", "seq", "content", "input"):
+        val = row.get(key)
+        if isinstance(val, str) and val:
+            return val
+    # Fallback: concatenate any string fields
+    parts = [v for v in row.values() if isinstance(v, str)]
+    return "".join(parts)
+
+
+def stream_hf_to_parquet_shards(
+    repo_id: str,
+    configs: list[str | None],
+    out_dir: Path,
+    target_tokens: int,
+    chars_per_token: float,
+    rows_per_shard: int = 20_000,
+    split: str = "train",
+) -> None:
+    """
+    Stream rows from one or more HF dataset configs and write Parquet shards
+    until `target_tokens` (estimated via chars / chars_per_token) is reached.
+    Supports resuming from existing shards & progress.json.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    progress_file = out_dir / "progress.json"
+
+    tokens_so_far = 0
+    rows_so_far = 0
+    shard_idx = 0
+    if progress_file.exists():
+        state = json.loads(progress_file.read_text(encoding="utf-8"))
+        tokens_so_far = int(state.get("tokens_so_far", 0))
+        rows_so_far = int(state.get("rows_so_far", 0))
+        shard_idx = int(state.get("shard_idx", 0))
+        LOG.info(
+            "Resuming %s from shard=%d, rows=%d, tokens=%d / %d",
+            repo_id,
+            shard_idx,
+            rows_so_far,
+            tokens_so_far,
+            target_tokens,
+        )
+
+    if tokens_so_far >= target_tokens:
+        LOG.info("Target already reached for %s (%d >= %d)", repo_id, tokens_so_far, target_tokens)
+        return
+
+    # Open iterators for all configs and round-robin across them
+    streams = []
+    for cfg in configs:
+        LOG.info("Opening streaming iterator: %s config=%s split=%s", repo_id, cfg, split)
+        ds = (
+            load_dataset(repo_id, cfg, split=split, streaming=True)
+            if cfg is not None
+            else load_dataset(repo_id, split=split, streaming=True)
+        )
+        streams.append((cfg or "default", iter(ds)))
+
+    # Fast-forward skipped rows if resuming
+    skipped = 0
+    if rows_so_far > 0:
+        LOG.info("Skipping %d already-saved rows across %d stream(s)...", rows_so_far, len(streams))
+        idx = 0
+        while skipped < rows_so_far and streams:
+            cfg_name, it = streams[idx % len(streams)]
+            try:
+                next(it)
+                skipped += 1
+                idx += 1
+            except StopIteration:
+                streams.pop(idx % len(streams))
+
+    buf: list[dict] = []
+    pbar = tqdm(
+        total=target_tokens,
+        initial=tokens_so_far,
+        unit="tok",
+        unit_scale=True,
+        desc=out_dir.name,
+    )
+
+    def flush_shard() -> None:
+        nonlocal shard_idx, buf
+        if not buf:
+            return
+        shard_path = out_dir / f"shard_{shard_idx:05d}.parquet"
+        tmp_path = out_dir / f"shard_{shard_idx:05d}.parquet.tmp"
+        table = pa.Table.from_pylist(buf)
+        pq.write_table(table, tmp_path, compression="zstd")
+        tmp_path.replace(shard_path)
+        shard_idx += 1
+        buf = []
+        progress_file.write_text(
+            json.dumps(
+                {
+                    "repo_id": repo_id,
+                    "configs": configs,
+                    "tokens_so_far": tokens_so_far,
+                    "rows_so_far": rows_so_far,
+                    "shard_idx": shard_idx,
+                    "target_tokens": target_tokens,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    rr_idx = 0
+    while tokens_so_far < target_tokens and streams:
+        pos = rr_idx % len(streams)
+        cfg_name, it = streams[pos]
+        try:
+            row = next(it)
+        except StopIteration:
+            LOG.info("Stream exhausted: %s/%s", repo_id, cfg_name)
+            streams.pop(pos)
+            continue
+
+        rr_idx += 1
+        text = _extract_text_for_length(row)
+        if not text:
+            continue
+        est_toks = max(1, int(len(text) / chars_per_token))
+        # Use a uniform 3-column Arrow schema so heterogeneous configs never collide on column types
+        meta = {k: v for k, v in row.items() if v is not text}
+        clean_row = {
+            "source_config": str(cfg_name),
+            "text": text,
+            "meta_json": json.dumps(meta, ensure_ascii=False, default=str),
+        }
+        buf.append(clean_row)
+        rows_so_far += 1
+        tokens_so_far += est_toks
+        pbar.update(est_toks)
+
+        if len(buf) >= rows_per_shard:
+            flush_shard()
+
+    flush_shard()
+    pbar.close()
+    LOG.info(
+        "Completed streaming %s -> %s: %d shards, %d rows, ~%d tokens",
+        repo_id,
+        out_dir,
+        shard_idx,
+        rows_so_far,
+        tokens_so_far,
+    )
+
+
+def download_http_resumable(urls: list[str], dest_path: Path, retries: int = 4) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+
+    last_err: Exception | None = None
+    for url in urls:
+        for attempt in range(1, retries + 1):
+            try:
+                existing = part_path.stat().st_size if part_path.exists() else 0
+                headers = {"User-Agent": "tumbleweed-x-downloader/1.0"}
+                if existing > 0:
+                    headers["Range"] = f"bytes={existing}-"
+
+                LOG.info("Downloading %s (attempt %d/%d, resume=%d B)", url, attempt, retries, existing)
+                with requests.get(url, headers=headers, stream=True, timeout=(30, 120)) as resp:
+                    if resp.status_code == 416:
+                        # Already complete
+                        part_path.replace(dest_path)
+                        return
+                    resp.raise_for_status()
+
+                    if resp.status_code == 200 and existing > 0:
+                        # Server ignored Range header; restart clean
+                        existing = 0
+                        mode = "wb"
+                    else:
+                        mode = "ab" if existing > 0 else "wb"
+
+                    total = int(resp.headers.get("Content-Length", 0))
+                    total_all = existing + total if total > 0 else None
+
+                    with (
+                        open(part_path, mode) as f,
+                        tqdm(
+                            total=total_all,
+                            initial=existing,
+                            unit="B",
+                            unit_scale=True,
+                            desc=dest_path.name,
+                        ) as bar,
+                    ):
+                        for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                                bar.update(len(chunk))
+
+                part_path.replace(dest_path)
+                LOG.info("Saved %s (%d bytes)", dest_path, dest_path.stat().st_size)
+                return
+            except Exception as exc:
+                last_err = exc
+                wait = min(30, 2**attempt)
+                LOG.warning("Failed %s (attempt %d): %s — retrying in %ds", url, attempt, exc, wait)
+                time.sleep(wait)
+
+    raise RuntimeError(f"All URLs failed for {dest_path.name}: {last_err}")
+
+
+# =============================================================================
+# Individual Task Functions
+# =============================================================================
+
+
+def task_fineweb_edu_200m(data_dir: Path) -> None:
+    stream_hf_to_parquet_shards(
+        repo_id="HuggingFaceFW/fineweb-edu",
+        configs=["sample-10BT"],
+        out_dir=data_dir / "datasets" / "phase0" / "fineweb_edu_200m",
+        target_tokens=200_000_000,
+        chars_per_token=4.0,
+        rows_per_shard=20_000,
+    )
+
+
+def task_finedna_mid_1_5b(data_dir: Path) -> None:
+    all_configs = get_dataset_config_names("HuggingFaceBio/FineDNA")
+    LOG.info("Discovered %d FineDNA configs: %s", len(all_configs), all_configs)
+
+    mid_configs = [c for c in all_configs if c.startswith("mid_")]
+    dna_mid_configs = [
+        c
+        for c in mid_configs
+        if any(k in c.lower() for k in ("dna", "mrna", "genome", "genomic", "gene", "seq", "opengenome", "generator"))
+    ]
+    selected = dna_mid_configs if dna_mid_configs else (mid_configs if mid_configs else [all_configs[0]])
+    LOG.info("Selected FineDNA mid-training DNA configs (%d): %s", len(selected), selected)
+
+    # 6-mer tokenization ~= 6 base pairs per DNA token -> 1.5B DNA tokens ~= 9B bp
+    stream_hf_to_parquet_shards(
+        repo_id="HuggingFaceBio/FineDNA",
+        configs=selected,
+        out_dir=data_dir / "datasets" / "phase0" / "finedna_mid_1.5b",
+        target_tokens=1_500_000_000,
+        chars_per_token=6.0,
+        rows_per_shard=10_000,
+    )
+
+
+def task_qwen4_35b_a3b_fp8(data_dir: Path) -> None:
+    download_hf_model(
+        repo_id="Qwen/Qwen4-35B-A3B-FP8",
+        local_dir=data_dir / "models" / "base" / "Qwen4-35B-A3B-FP8",
+        max_workers=8,
+    )
+
+
+def task_encoder_nt_v2_500m(data_dir: Path) -> None:
+    download_hf_model(
+        repo_id="InstaDeepAI/nucleotide-transformer-v2-500m-multi-species",
+        local_dir=data_dir / "models" / "encoders" / "nucleotide-transformer-v2-500m-multi-species",
+    )
+
+
+def task_encoder_esmc_600m(data_dir: Path) -> None:
+    download_hf_model(
+        repo_id="biohub/ESMC-600M",
+        local_dir=data_dir / "models" / "encoders" / "ESMC-600M",
+    )
+
+
+def task_encoder_unimol(data_dir: Path) -> None:
+    download_hf_model(
+        repo_id="dptech/Uni-Mol-Models",
+        local_dir=data_dir / "models" / "encoders" / "Uni-Mol-Models",
+        allow_patterns=[
+            "README.md",
+            "*mol_pre_no_h*",
+            "*pocket_pre*",
+            "*mol.dict.txt",
+            "*pocket.dict.txt",
+            "*.json",
+        ],
+    )
+
+
+def task_finedna_sft_mix(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        repo_id="HuggingFaceBio/FineDNA",
+        config_name="sft_mix",
+        local_dir=data_dir / "datasets" / "phase1" / "finedna_sft_mix",
+    )
+
+
+def task_finedna_rl_mix(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        repo_id="HuggingFaceBio/FineDNA",
+        config_name="rl_mix",
+        local_dir=data_dir / "datasets" / "phase1" / "finedna_rl_mix",
+    )
+
+
+def task_wanglab_kegg(data_dir: Path) -> None:
+    download_hf_dataset_full("wanglab/kegg", data_dir / "datasets" / "phase1" / "wanglab_kegg")
+
+
+def task_wanglab_vep_coding(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "wanglab/variant_effect_coding",
+        data_dir / "datasets" / "phase1" / "wanglab_vep_coding",
+    )
+
+
+def task_wanglab_vep_non_snv(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "wanglab/variant_effect_non_snv",
+        data_dir / "datasets" / "phase1" / "wanglab_vep_non_snv",
+    )
+
+
+def task_bioreason_pro_sft(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "wanglab/bioreason-pro-sft-reasoning-data",
+        data_dir / "datasets" / "phase1" / "bioreason_pro_sft",
+    )
+
+
+def task_bioreason_pro_rl(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "wanglab/bioreason-pro-rl-reasoning-data",
+        data_dir / "datasets" / "phase1" / "bioreason_pro_rl",
+    )
+
+
+def task_bioreason_pro_test(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "wanglab/bioreason-pro-test-data",
+        data_dir / "datasets" / "phase1" / "bioreason_pro_test",
+    )
+
+
+def task_mol_instructions(data_dir: Path) -> None:
+    out_dir = data_dir / "datasets" / "phase1" / "mol_instructions"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Mol-Instructions ships raw JSON archives in the HF dataset repo; snapshot_download avoids script issues
+    LOG.info("Downloading HF dataset snapshot zjunlp/Mol-Instructions -> %s", out_dir)
+    snapshot_download(
+        repo_id="zjunlp/Mol-Instructions",
+        repo_type="dataset",
+        local_dir=str(out_dir),
+        max_workers=6,
+    )
+
+
+def task_binding_affinity(data_dir: Path) -> None:
+    download_hf_dataset_full(
+        "jglaser/binding_affinity",
+        data_dir / "datasets" / "phase1" / "binding_affinity",
+    )
+
+
+def task_tdc_datasets(data_dir: Path) -> None:
+    out_dir = data_dir / "datasets" / "phase1" / "tdc"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    tdc_script = f"""
+import os
+from pathlib import Path
+from tdc.multi_pred import DTI
+from tdc.single_pred import ADME, Tox
+
+out = Path({str(out_dir)!r})
+dti_dir = out / "dti"
+admet_dir = out / "admet"
+dti_dir.mkdir(parents=True, exist_ok=True)
+admet_dir.mkdir(parents=True, exist_ok=True)
+
+for name in ["BindingDB_Kd", "BindingDB_Ki", "BindingDB_IC50"]:
+    print(f"[TDC] Fetching DTI {{name}}...", flush=True)
+    data = DTI(name=name, path=str(dti_dir))
+    df = data.get_data()
+    df.to_parquet(dti_dir / f"{{name}}.parquet", index=False)
+
+adme_names = ["Caco2_Wang", "BBB_Martins", "CYP2D6_Veith", "CYP3A4_Veith", "Half_Life_Obach", "Clearance_Hepatocyte_AZ"]
+for name in adme_names:
+    print(f"[TDC] Fetching ADME {{name}}...", flush=True)
+    data = ADME(name=name, path=str(admet_dir))
+    data.get_data().to_parquet(admet_dir / f"{{name}}.parquet", index=False)
+
+tox_names = ["hERG", "AMES", "DILI", "LD50_Zhu", "ClinTox"]
+for name in tox_names:
+    print(f"[TDC] Fetching Tox {{name}}...", flush=True)
+    data = Tox(name=name, path=str(admet_dir))
+    data.get_data().to_parquet(admet_dir / f"{{name}}.parquet", index=False)
+
+print("[TDC] All TDC datasets downloaded successfully.", flush=True)
+"""
+    # Run in an isolated uv environment (Python 3.11 for maximum PyTDC wheel compatibility)
+    cmd = [uv_bin, "run", "--python", "3.11", "--with", "PyTDC", "--with", "pyarrow", "python", "-c", tdc_script]
+    LOG.info("Running isolated PyTDC download via uv: %s", " ".join(cmd[:7]))
+    subprocess.run(cmd, check=True)
+
+
+def task_uniprot_sprot(data_dir: Path) -> None:
+    download_http_resumable(
+        urls=[
+            "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
+        ],
+        dest_path=data_dir / "datasets" / "phase1" / "uniprot" / "uniprot_sprot.fasta.gz",
+    )
+
+
+def task_clinvar_summary(data_dir: Path) -> None:
+    download_http_resumable(
+        urls=[
+            "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/tab_delimited/variant_summary.txt.gz",
+        ],
+        dest_path=data_dir / "datasets" / "phase1" / "clinvar" / "variant_summary.txt.gz",
+    )
+
+
+def task_pharmgkb_clinical(data_dir: Path) -> None:
+    download_http_resumable(
+        urls=[
+            "https://api.clinpgx.org/v1/download/file/data/clinicalAnnotations.zip",
+            "https://api.pharmgkb.org/v1/download/file/data/clinicalAnnotations.zip",
+        ],
+        dest_path=data_dir / "datasets" / "phase1" / "pharmgkb" / "clinicalAnnotations.zip",
+    )
+
+
+def task_eval_lab_bench(data_dir: Path) -> None:
+    out_dir = data_dir / "datasets" / "eval" / "lab_bench"
+    configs = get_dataset_config_names("futurehouse/lab-bench")
+    LOG.info("Downloading futurehouse/lab-bench configs: %s", configs)
+    for cfg in configs:
+        download_hf_dataset_full("futurehouse/lab-bench", out_dir / cfg, config_name=cfg)
+
+
+def task_eval_mmlu_pro(data_dir: Path) -> None:
+    download_hf_dataset_full("TIGER-Lab/MMLU-Pro", data_dir / "datasets" / "eval" / "mmlu_pro")
+
+
+ALL_TASKS: list[TaskSpec] = [
+    # Phase 0 (~62 GB) — fast streaming samples first, then 60 GB FP8 base model
+    TaskSpec("fineweb_edu_200m", "phase0", "FineWeb-Edu 200M English replay (streaming)", task_fineweb_edu_200m),
+    TaskSpec("finedna_mid_1_5b", "phase0", "FineDNA mid_* 1.5B DNA tokens (streaming)", task_finedna_mid_1_5b),
+    TaskSpec("qwen4_35b_a3b_fp8", "phase0", "Qwen/Qwen4-35B-A3B-FP8 (~60 GB)", task_qwen4_35b_a3b_fp8),
+    # Phase 1 Encoders (~2.5 GB)
+    TaskSpec("encoder_nt_v2_500m", "phase1", "DNA Encoder: Nucleotide Transformer v2 500M", task_encoder_nt_v2_500m),
+    TaskSpec("encoder_esmc_600m", "phase1", "AA Encoder: biohub/ESMC-600M", task_encoder_esmc_600m),
+    TaskSpec("encoder_unimol", "phase1", "Small-Mol Encoder: dptech/Uni-Mol-Models", task_encoder_unimol),
+    # Phase 1 SFT / RL / Cross-Modal Datasets (<10 GB)
+    TaskSpec("finedna_sft_mix", "phase1", "FineDNA sft_mix (~204k)", task_finedna_sft_mix),
+    TaskSpec("finedna_rl_mix", "phase1", "FineDNA rl_mix (~98k)", task_finedna_rl_mix),
+    TaskSpec("wanglab_kegg", "phase1", "BioReason KEGG disease pathways", task_wanglab_kegg),
+    TaskSpec("wanglab_vep_coding", "phase1", "BioReason VEP coding variants", task_wanglab_vep_coding),
+    TaskSpec("wanglab_vep_non_snv", "phase1", "BioReason VEP non-SNV/indel variants", task_wanglab_vep_non_snv),
+    TaskSpec("bioreason_pro_sft", "phase1", "BioReason-Pro SFT protein reasoning traces", task_bioreason_pro_sft),
+    TaskSpec("bioreason_pro_rl", "phase1", "BioReason-Pro RL protein GO prompts", task_bioreason_pro_rl),
+    TaskSpec("bioreason_pro_test", "phase1", "BioReason-Pro held-out test set", task_bioreason_pro_test),
+    TaskSpec("mol_instructions", "phase1", "zjunlp/Mol-Instructions snapshot", task_mol_instructions),
+    TaskSpec("binding_affinity", "phase1", "BindingDB HF (jglaser/binding_affinity)", task_binding_affinity),
+    TaskSpec("tdc_datasets", "phase1", "PyTDC BindingDB + ADMET datasets", task_tdc_datasets),
+    TaskSpec("uniprot_sprot", "phase1", "UniProt Swiss-Prot FASTA", task_uniprot_sprot),
+    TaskSpec("clinvar_summary", "phase1", "NCBI ClinVar variant_summary.txt.gz", task_clinvar_summary),
+    TaskSpec("pharmgkb_clinical", "phase1", "PharmGKB/ClinPGx clinicalAnnotations.zip", task_pharmgkb_clinical),
+    TaskSpec("eval_lab_bench", "phase1", "Eval: futurehouse/lab-bench", task_eval_lab_bench),
+    TaskSpec("eval_mmlu_pro", "phase1", "Eval: TIGER-Lab/MMLU-Pro", task_eval_mmlu_pro),
+]
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Download Tumbleweed-X Phase 0 & Phase 1 assets.")
+    p.add_argument("--phase", choices=["phase0", "phase1", "all"], default="all")
+    p.add_argument("--only", nargs="+", help="Run only specific task ID(s)")
+    p.add_argument("--skip", nargs="+", default=[], help="Skip specific task ID(s)")
+    p.add_argument("--force", action="store_true", help="Re-run tasks even if .done marker exists")
+    p.add_argument("--data-dir", type=Path, default=Path("data"), help="Target data directory")
+    p.add_argument("--log-file", type=Path, default=Path("logs/download.log"), help="Log output file")
+    p.add_argument("--list", action="store_true", help="List available tasks and exit")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.list:
+        for t in ALL_TASKS:
+            print(f"[{t.phase}] {t.task_id:24s} - {t.description}")
+        return 0
+
+    data_dir = args.data_dir.resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    setup_logging(args.log_file.resolve())
+
+    # Disk space check
+    usage = shutil.disk_usage(data_dir)
+    free_gb = usage.free / (1024**3)
+    LOG.info("Target data directory: %s (%.1f GB free)", data_dir, free_gb)
+    if free_gb < 100 and args.phase in ("phase0", "all") and not args.only:
+        LOG.warning("Low disk space (<100 GB free). Proceeding with caution...")
+
+    selected = []
+    for t in ALL_TASKS:
+        if args.only:
+            if t.task_id in args.only:
+                selected.append(t)
+        else:
+            if (args.phase == "all" or t.phase == args.phase) and t.task_id not in args.skip:
+                selected.append(t)
+
+    if not selected:
+        LOG.error("No tasks matched selection.")
+        return 1
+
+    LOG.info("Queued %d download task(s): %s", len(selected), [t.task_id for t in selected])
+    results: dict[str, dict] = {}
+    failed: list[str] = []
+
+    for i, task in enumerate(selected, start=1):
+        marker = done_marker(data_dir, task.task_id)
+        if marker.exists() and not args.force:
+            LOG.info("[%d/%d] SKIP (already done): %s", i, len(selected), task.task_id)
+            results[task.task_id] = {"status": "skipped", "phase": task.phase}
+            continue
+
+        LOG.info("=" * 72)
+        LOG.info("[%d/%d] START %s (%s): %s", i, len(selected), task.task_id, task.phase, task.description)
+        t0 = time.time()
+        try:
+            task.fn(data_dir)
+            elapsed = time.time() - t0
+            mark_done(data_dir, task.task_id, {"elapsed_sec": round(elapsed, 1)})
+            LOG.info("[%d/%d] DONE  %s in %.1fs", i, len(selected), task.task_id, elapsed)
+            results[task.task_id] = {"status": "ok", "phase": task.phase, "elapsed_sec": round(elapsed, 1)}
+        except Exception as exc:
+            elapsed = time.time() - t0
+            LOG.exception("[%d/%d] FAIL  %s after %.1fs: %s", i, len(selected), task.task_id, elapsed, exc)
+            results[task.task_id] = {
+                "status": "failed",
+                "phase": task.phase,
+                "elapsed_sec": round(elapsed, 1),
+                "error": str(exc),
+            }
+            failed.append(task.task_id)
+
+    report_path = data_dir / "download_report.json"
+    report_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    LOG.info("=" * 72)
+    LOG.info("Download summary written to %s", report_path)
+    ok_cnt = sum(1 for r in results.values() if r["status"] in ("ok", "skipped"))
+    LOG.info("Succeeded/Skipped: %d / %d | Failed: %d (%s)", ok_cnt, len(selected), len(failed), failed)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
