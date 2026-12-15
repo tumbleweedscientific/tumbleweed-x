@@ -18,12 +18,58 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
+
+
+def _sanitize_runtime_env() -> list[str]:
+    """
+    Remove stale CA bundle paths (e.g. deleted /tmp/proxy_cert_*.pem inherited by a
+    long-lived tmux server) and unreachable loopback proxies before importing HTTP libs.
+    """
+    notes: list[str] = []
+    ca_vars = (
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "PIP_CERT",
+        "GIT_SSL_CAINFO",
+        "NODE_EXTRA_CA_CERTS",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    )
+    for var in ca_vars:
+        val = os.environ.get(var)
+        if val and not Path(val).exists():
+            os.environ.pop(var, None)
+            notes.append(f"Unset stale {var}={val} (path does not exist)")
+
+    proxy_vars = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+    for var in proxy_vars:
+        val = os.environ.get(var)
+        if not val:
+            continue
+        parsed = urlparse(val if "://" in val else f"http://{val}")
+        host = parsed.hostname
+        port = parsed.port
+        if host in ("127.0.0.1", "localhost") and port:
+            try:
+                with socket.create_connection((host, port), timeout=0.5):
+                    pass
+            except OSError:
+                os.environ.pop(var, None)
+                notes.append(f"Unset unreachable loopback {var}={val}")
+    return notes
+
+
+_ENV_SANITIZE_NOTES = _sanitize_runtime_env()
 
 # Enable fast HF transfer only if package is installed (respecting user overrides)
 if importlib.util.find_spec("hf_transfer") is not None:
@@ -531,7 +577,14 @@ print("[TDC] All TDC datasets downloaded successfully.", flush=True)
     # Run in an isolated uv environment (Python 3.11 for maximum PyTDC wheel compatibility)
     cmd = [uv_bin, "run", "--python", "3.11", "--with", "PyTDC", "--with", "pyarrow", "python", "-c", tdc_script]
     LOG.info("Running isolated PyTDC download via uv: %s", " ".join(cmd[:7]))
-    subprocess.run(cmd, check=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.stdout:
+        for line in proc.stdout.strip().splitlines():
+            LOG.info("  [PyTDC] %s", line)
+    if proc.returncode != 0:
+        if proc.stderr:
+            LOG.error("  [PyTDC stderr]\n%s", proc.stderr[-2000:])
+        raise RuntimeError(f"PyTDC download failed with exit code {proc.returncode}")
 
 
 def task_uniprot_sprot(data_dir: Path) -> None:
@@ -625,6 +678,9 @@ def main() -> int:
     data_dir = args.data_dir.resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(args.log_file.resolve())
+
+    for note in _ENV_SANITIZE_NOTES:
+        LOG.warning("Env sanitize: %s", note)
 
     # Disk space check
     usage = shutil.disk_usage(data_dir)
