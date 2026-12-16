@@ -1,37 +1,56 @@
 """
 Qwen4-35B-A3B Model Surgery & Parameter-Efficient Patching Utilities.
 
-Provides four verified building blocks derived directly from `Qwen4-35B-A3B-FP8`'s actual
-checkpoint structure (`layers.1.ple`, untied BF16 `embed_tokens`/`lm_head`, 4-stream HC):
-  1. `expand_embeddings_and_lm_head`: Resize `[248320, 2048] -> [254080, 2048]` with
+Provides verified building blocks derived directly from `Qwen4-35B-A3B-FP8`'s actual
+checkpoint structure (`layers.1.ple`, untied BF16 `embed_tokens`/`lm_head`, 4-stream HC,
+BF16 attention + shared_expert, FP8 routed experts & 128-shard CPU-offloaded PLE):
+  1. `expand_embeddings_and_lm_head`: Resize `[248320, D] -> [254080, D]` with
      Subword-Mean initialization (0.5x damped on `lm_head`) + gradient hook freezing `[:248320]`.
   2. `TextEngramBypassAndBioEngram`: Wraps `model.language_model.layers.1.ple` so tokens
-     with `input_ids >= 248320` bypass the frozen 20.5B text Engram (zero OOB risk & zero
-     text-memory pollution) while simultaneously running our standalone `CanonicalBioEngram`.
-  3. `CPUOffloadFP8TextEngram`: Offloads Qwen4's 128 FP8 PLE shards (`~20.48 GB` total!)
-     into pinned Host CPU RAM with on-the-fly dequantized lookup (`weight_scale`), keeping
-     GPU VRAM free on 24GB/80GB/141GB cards.
-  4. `save_trainable_delta` / `load_trainable_delta`: Persist ONLY the ~0.8B-1.1B trainable
-     parameters (~1.5-2.2 GB safetensors) instead of saving 57B full checkpoints.
+     with `input_ids >= 248320` bypass the frozen 20.5B text Engram (replacing bio IDs with
+     `eos_token_id=248044` for clean segment reset, masking `conv_mask` on bio tokens, and
+     zeroing text PLE output on bio positions) while running our standalone `CanonicalBioEngram`
+     (or none in Group A baseline).
+  3. `patch_qwen4_for_phase0`: One-call Phase 0 surgery supporting Ablation Groups A / B / C,
+     strict Attention + Shared-Expert LoRA (zero touch on `visual`, `ple`, `experts`),
+     activation checkpointing, and AdamW-safe differential-LR param groups (`wd=0.0` on
+     embeddings so frozen base rows remain bit-for-bit identical across all optimizer steps).
+  4. `CPUOffloadFP8TextEngram`: Direct host-RAM FP8 loader/lookup utility for Qwen4's 128
+     PLE shards (`~20.48 GB`).
+  5. `save_trainable_delta` / `load_trainable_delta`: Persist ONLY the ~0.3B-0.6B trainable
+     parameters (~0.6-1.5 GB safetensors) instead of saving 57B full checkpoints.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from .bio_engram import CanonicalBioEngram
+from .bio_engram import BioEngramConfig, CanonicalBioEngram
 from .tokenizer_bio import TumbleweedBioTokenizer
 from .vocab_spec import EXTENDED_VOCAB_SIZE, QWEN4_BASE_VOCAB_SIZE
 
 LOG = logging.getLogger("tumbleweed.qwen4_patch")
+
+# Strict PEFT regex matching ONLY Qwen4 language-model Attention (QSA + Gated DeltaNet)
+# and Shared Expert projections. Explicitly excludes `visual`, `ple`, `bio_engram`,
+# `indexer`, `hyper_connection`, and the 256 FP8 routed `mlp.experts`.
+PHASE0_LORA_TARGET_REGEX = (
+    r".*(?:language_model\.)?layers\.\d+\."
+    r"(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)"
+    r"|linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj))$"
+)
 
 
 def _install_base_row_freeze_hook(weight: nn.Parameter, base_vocab_size: int) -> Any:
@@ -112,26 +131,50 @@ def expand_embeddings_and_lm_head(
 
 class TextEngramBypassAndBioEngram(nn.Module):
     """
-    Drop-in wrapper around Qwen4's `model.language_model.layers.1.ple` module.
+    Drop-in wrapper around Qwen4's `model.language_model.layers.1.ple` (`Qwen4MoeTextPLELayer`).
+
+    Exact signature compatible with `transformers==5.27.1`:
+      `ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)`
 
     For any sequence containing mixed text (`< 248320`) and bio (`>= 248320`) tokens:
-      1. Sanitizes `input_ids` passed to the frozen text PLE so `id >= 248320` becomes safe
-         sentinel `0` (preventing OOB hash / compressed-vocab crashes).
-      2. Zeroes the text PLE contribution on all bio positions (`id >= 248320`), ensuring
-         bio tokens never receive spurious text-Engram noise.
-      3. Runs our standalone `CanonicalBioEngram` on bio positions and sums both deltas.
+      1. Sanitizes `input_ids` passed to the frozen text PLE so `id >= 248320` becomes
+         `eos_token_id` (`248044` on Qwen4, or `0` on mocks without `ple_embedding`), preventing
+         OOB hash crashes AND cleanly resetting text n-gram context across bio spans.
+      2. Masks `conv_mask` on bio positions (when supported by `text_ple`) so bio tokens never
+         bleed into subsequent text tokens via the frozen text PLE's dilated `conv1d`.
+      3. Zeroes the text PLE output on all bio positions (`id >= 248320`).
+      4. Runs our standalone `CanonicalBioEngram` (when present; `None` in Group A baseline) on
+         bio positions with optional packed `doc_ids` isolation and sums both deltas.
     """
 
     def __init__(
         self,
         text_ple: nn.Module,
-        bio_engram: CanonicalBioEngram,
+        bio_engram: CanonicalBioEngram | None = None,
         base_vocab_size: int = QWEN4_BASE_VOCAB_SIZE,
+        safe_sentinel_id: int | None = None,
     ) -> None:
         super().__init__()
         self.text_ple = text_ple
         self.bio_engram = bio_engram
         self.base_vocab_size = base_vocab_size
+
+        # Auto-detect Qwen4's eos_token_id (248044) for clean n-gram segment boundary resets
+        if safe_sentinel_id is not None:
+            self.safe_sentinel_id = int(safe_sentinel_id)
+        else:
+            ple_emb = getattr(text_ple, "ple_embedding", None)
+            eos_id = getattr(ple_emb, "eos_token_id", None)
+            if isinstance(eos_id, list) and eos_id:
+                eos_id = eos_id[0]
+            self.safe_sentinel_id = int(eos_id) if isinstance(eos_id, int) and 0 <= eos_id < base_vocab_size else 0
+
+        sig = inspect.signature(text_ple.forward)
+        self._text_ple_accepts_conv_mask = "conv_mask" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        # Side-channel for packed document IDs without triggering causal_conv1d `seq_idx` errors
+        self._active_doc_ids: torch.Tensor | None = None
 
         # Freeze the entire 20.5B text PLE module
         for p in self.text_ple.parameters():
@@ -143,23 +186,455 @@ class TextEngramBypassAndBioEngram(nn.Module):
         input_ids: torch.Tensor,
         *args: Any,
         doc_ids: torch.Tensor | None = None,
+        conv_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         is_bio = input_ids >= self.base_vocab_size  # [B, T]
-        safe_text_ids = torch.where(is_bio, torch.zeros_like(input_ids), input_ids)
+        has_bio = bool(is_bio.any())
+
+        if has_bio:
+            safe_text_ids = torch.where(
+                is_bio,
+                torch.full_like(input_ids, self.safe_sentinel_id),
+                input_ids,
+            )
+        else:
+            safe_text_ids = input_ids
+
+        text_kwargs = dict(kwargs)
+        if self._text_ple_accepts_conv_mask:
+            if has_bio:
+                text_valid = ~is_bio
+                if conv_mask is not None:
+                    text_conv_mask = conv_mask.bool() & text_valid
+                    text_kwargs["conv_mask"] = text_conv_mask.to(dtype=conv_mask.dtype)
+                else:
+                    text_kwargs["conv_mask"] = text_valid
+            elif conv_mask is not None:
+                text_kwargs["conv_mask"] = conv_mask
 
         with torch.no_grad():
-            text_delta = self.text_ple(hidden_states, safe_text_ids, *args, **kwargs)
+            text_delta = self.text_ple(hidden_states, safe_text_ids, *args, **text_kwargs)
 
-        # Zero out text-Engram delta on bio token positions
-        if bool(is_bio.any()):
+        # Zero out text-Engram delta on bio token positions (blocks upstream text conv1d bleed)
+        if has_bio:
             keep_text = (~is_bio).to(dtype=text_delta.dtype)
             while keep_text.ndim < text_delta.ndim:
                 keep_text = keep_text.unsqueeze(-1)
             text_delta = text_delta * keep_text
 
-        bio_delta = self.bio_engram(hidden_states, input_ids, doc_ids=doc_ids)
+        if self.bio_engram is None:
+            return text_delta
+
+        active_doc_ids = doc_ids
+        if active_doc_ids is None:
+            active_doc_ids = self._active_doc_ids
+        if active_doc_ids is None:
+            active_doc_ids = kwargs.get("seq_idx")
+
+        bio_delta = self.bio_engram(hidden_states, input_ids, doc_ids=active_doc_ids)
         return text_delta + bio_delta
+
+
+@contextmanager
+def bio_doc_ids_context(
+    ple_wrapper: TextEngramBypassAndBioEngram | None,
+    doc_ids: torch.Tensor | None,
+) -> Iterator[None]:
+    """
+    Supply packed `doc_ids` to `CanonicalBioEngram` cleanly without passing `seq_idx` into
+    Qwen4's `causal_conv1d_fn` (which raises ValueError if `causal-conv1d` C++ kernels are absent).
+
+    IMPORTANT: When activation/gradient checkpointing is enabled, wrap BOTH `forward` AND
+    `loss.backward()` inside this context manager so recomputation uses the exact same `doc_ids`!
+    """
+    if ple_wrapper is None:
+        yield
+        return
+    prev = ple_wrapper._active_doc_ids
+    ple_wrapper._active_doc_ids = doc_ids
+    try:
+        yield
+    finally:
+        ple_wrapper._active_doc_ids = prev
+
+
+def _resolve_qwen4_components(model: nn.Module) -> tuple[nn.Module, Any, nn.Linear, nn.Module | None]:
+    """
+    Locate `(language_model, text_config, lm_head, vision_model)` on either
+    `Qwen4MoeForConditionalGeneration` or `Qwen4MoeForCausalLM` (unwrapped).
+    """
+    inner = getattr(model, "model", None)
+    if inner is None:
+        raise ValueError(f"Unsupported model type {type(model).__name__}: missing `.model`")
+    if hasattr(inner, "language_model"):
+        lang_model = inner.language_model
+        text_cfg = model.config.text_config
+        vision_model = getattr(inner, "visual", None)
+    else:
+        lang_model = inner
+        text_cfg = model.config
+        vision_model = None
+    lm_head = model.lm_head
+    return lang_model, text_cfg, lm_head, vision_model
+
+
+@dataclass
+class Phase0PatchConfig:
+    group: str = "C"  # "A" (no Bio-Engram), "B" (plain Bio-Engram), "C" (Canonical RC Bio-Engram)
+    buckets_per_head: int = 125_003  # ~256M params at head_dim=128, 16 heads (~512 MB BF16)
+    heads_per_ngram: int = 8
+    head_dim: int = 128
+    conv_kernel_size: int = 4
+    conv_dilation: int = 3
+    use_lora: bool = True
+    lora_r: int = 32
+    lora_alpha: int = 64
+    lora_dropout: float = 0.05
+    freeze_base_vocab_rows: bool = True
+    enable_activation_checkpointing: bool = True
+    lm_head_init_scale: float = 0.5
+    seed: int = 20261216
+
+
+@dataclass
+class Phase0PatchedBundle:
+    model: nn.Module
+    group: str
+    ple_wrapper: TextEngramBypassAndBioEngram
+    bio_engram: CanonicalBioEngram | None
+    embed_tokens: nn.Embedding
+    lm_head: nn.Linear
+    hooks: list[Any] = field(default_factory=list)
+    param_counts: dict[str, int] = field(default_factory=dict)
+
+    def remove_hooks(self) -> None:
+        for h in self.hooks:
+            h.remove()
+        self.hooks.clear()
+
+    def build_optimizer_param_groups(
+        self,
+        *,
+        lr_engram: float = 5e-4,
+        lr_embed: float = 3e-4,
+        lr_lora: float = 5e-5,
+        weight_decay: float = 0.01,
+    ) -> list[dict[str, Any]]:
+        """
+        Build differential-LR AdamW parameter groups with strict weight-decay hygiene:
+          - `embed_tokens` & `lm_head`: `weight_decay = 0.0` (CRITICAL: guarantees frozen rows
+            `[:248320]` stay bit-for-bit identical under decoupled AdamW weight decay!).
+          - `bio_engram.table`, `res_gate`, and RMSNorms: `weight_decay = 0.0`.
+          - `bio_engram` linear/conv projections: `lr_engram`, `weight_decay`.
+          - LoRA weights: `lr_lora`, `weight_decay`.
+        """
+        vocab_params: list[nn.Parameter] = []
+        engram_no_decay: list[nn.Parameter] = []
+        engram_decay: list[nn.Parameter] = []
+        lora_decay: list[nn.Parameter] = []
+
+        for name, p in self.model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.endswith("embed_tokens.weight") or name.endswith("lm_head.weight") or name.endswith("lm_head.bias"):
+                vocab_params.append(p)
+            elif "bio_engram." in name:
+                if "table.weight" in name or "res_gate" in name or "norm" in name or p.ndim < 2:
+                    engram_no_decay.append(p)
+                else:
+                    engram_decay.append(p)
+            else:
+                lora_decay.append(p)
+
+        groups: list[dict[str, Any]] = []
+        if vocab_params:
+            groups.append({"name": "bio_vocab", "params": vocab_params, "lr": lr_embed, "weight_decay": 0.0})
+        if engram_no_decay:
+            groups.append({"name": "bio_engram_no_decay", "params": engram_no_decay, "lr": lr_engram, "weight_decay": 0.0})
+        if engram_decay:
+            groups.append({"name": "bio_engram_decay", "params": engram_decay, "lr": lr_engram, "weight_decay": weight_decay})
+        if lora_decay:
+            groups.append({"name": "lora", "params": lora_decay, "lr": lr_lora, "weight_decay": weight_decay})
+        return groups
+
+
+def patch_qwen4_for_phase0(
+    model: nn.Module,
+    tokenizer: TumbleweedBioTokenizer,
+    cfg: Phase0PatchConfig | None = None,
+) -> Phase0PatchedBundle:
+    """
+    Apply full Phase 0 Tumbleweed-X surgery to a loaded `Qwen4MoeForConditionalGeneration`
+    (or `Qwen4MoeForCausalLM`) for Ablation Groups A / B / C:
+
+      - Group A: Expanded Bio-Vocab (254,080) + Attention/Shared-Expert LoRA, NO Bio-Engram
+                 (Text PLE is still safely wrapped to bypass bio tokens).
+      - Group B: Expanded Bio-Vocab + LoRA + Plain-Hash Bio-Engram (`use_dna_canonical_rc=False`).
+      - Group C: Expanded Bio-Vocab + LoRA + Canonical Reverse-Complement Bio-Engram (`use_dna_canonical_rc=True`).
+    """
+    cfg = cfg or Phase0PatchConfig()
+    group = cfg.group.upper()
+    if group not in ("A", "B", "C"):
+        raise ValueError(f"Invalid Phase 0 ablation group {cfg.group!r}; expected 'A', 'B', or 'C'")
+
+    lang_model, text_cfg, old_lm_head, vision_model = _resolve_qwen4_components(model)
+
+    # 1. Freeze every base parameter (including 256 FP8 routed experts, vision tower, & text PLE)
+    model.requires_grad_(False)
+    if vision_model is not None:
+        vision_model.eval()
+
+    # Disable KV cache for training + activation checkpointing compatibility
+    text_cfg.use_cache = False
+
+    # 2. Expand untied BF16 embed_tokens & lm_head: 248,320 -> 254,080 with Subword-Mean init
+    new_embed, new_lm_head, _ = expand_embeddings_and_lm_head(
+        lang_model.embed_tokens,
+        old_lm_head,
+        tokenizer,
+        freeze_base_rows=False,  # Installed AFTER PEFT wrapping below
+        lm_head_init_scale=cfg.lm_head_init_scale,
+        seed=cfg.seed,
+    )
+    lang_model.embed_tokens = new_embed
+    model.lm_head = new_lm_head
+    text_cfg.vocab_size = EXTENDED_VOCAB_SIZE
+    if hasattr(model, "vocab_size"):
+        model.vocab_size = EXTENDED_VOCAB_SIZE
+
+    # 3. Locate Qwen4's native Layer-2 text PLE (`ple_layer_ids=[2]` -> 0-based `layers[1].ple`)
+    ple_layer_ids = getattr(text_cfg, "ple_layer_ids", None) or [2]
+    ple_idx = int(ple_layer_ids[0]) - 1
+    orig_ple = lang_model.layers[ple_idx].ple
+    if orig_ple is None:
+        raise RuntimeError(f"Expected Qwen4 text PLE at layers[{ple_idx}].ple, found None")
+
+    # Instantiate standalone Bio-Engram for Groups B & C (None for Group A)
+    target_device = new_embed.weight.device
+    target_dtype = new_embed.weight.dtype
+    bio_engram: CanonicalBioEngram | None = None
+    if group in ("B", "C"):
+        bio_cfg = BioEngramConfig(
+            hidden_size=int(text_cfg.hidden_size),
+            hc_count=int(text_cfg.hc_count),
+            heads_per_ngram=cfg.heads_per_ngram,
+            head_dim=cfg.head_dim,
+            buckets_per_head=cfg.buckets_per_head,
+            conv_kernel_size=cfg.conv_kernel_size,
+            conv_dilation=cfg.conv_dilation,
+            use_dna_canonical_rc=(group == "C"),
+            use_aa_reduced_alphabet=True,
+            rms_norm_eps=float(text_cfg.rms_norm_eps),
+        )
+        bio_engram = CanonicalBioEngram(bio_cfg, vocab_spec=tokenizer.spec).to(device=target_device, dtype=target_dtype)
+
+    ple_wrapper = TextEngramBypassAndBioEngram(
+        text_ple=orig_ple,
+        bio_engram=bio_engram,
+        base_vocab_size=QWEN4_BASE_VOCAB_SIZE,
+    )
+    lang_model.layers[ple_idx].ple = ple_wrapper
+
+    # 4. Enable activation/gradient checkpointing BEFORE PEFT wrapping
+    if cfg.enable_activation_checkpointing:
+        if hasattr(model, "activation_checkpointing_enable"):
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        elif hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    # 5. Apply PEFT LoRA strictly on language-model Attention + Shared Expert (BF16 on Qwen4-FP8)
+    patched_model: nn.Module = model
+    if cfg.use_lora:
+        from peft import LoraConfig, get_peft_model
+
+        lora_cfg = LoraConfig(
+            r=cfg.lora_r,
+            lora_alpha=cfg.lora_alpha,
+            lora_dropout=cfg.lora_dropout,
+            bias="none",
+            target_modules=PHASE0_LORA_TARGET_REGEX,
+        )
+        patched_model = get_peft_model(model, lora_cfg)
+        # Sanity check: ensure zero accidental LoRA hits on visual, text_ple, bio_engram, or experts
+        bad_lora = [
+            n
+            for n, _ in patched_model.named_parameters()
+            if "lora_" in n and any(tok in n for tok in (".visual.", ".ple.", ".bio_engram.", ".experts."))
+        ]
+        if bad_lora:
+            raise RuntimeError(f"Unexpected LoRA modules attached outside target scope: {bad_lora[:5]}")
+
+    # 6. Re-enable trainable parameters AFTER PEFT (PEFT freezes non-LoRA params by default)
+    hooks: list[Any] = []
+    new_embed.weight.requires_grad_(True)
+    new_lm_head.weight.requires_grad_(True)
+    if cfg.freeze_base_vocab_rows:
+        hooks.append(_install_base_row_freeze_hook(new_embed.weight, QWEN4_BASE_VOCAB_SIZE))
+        hooks.append(_install_base_row_freeze_hook(new_lm_head.weight, QWEN4_BASE_VOCAB_SIZE))
+
+    if bio_engram is not None:
+        bio_engram.requires_grad_(True)
+
+    # Re-assert frozen invariants
+    ple_wrapper.text_ple.requires_grad_(False)
+    if vision_model is not None:
+        vision_model.requires_grad_(False)
+
+    # 7. Compute exact parameter breakdown (counting only the 5,760 active rows for vocab)
+    total_params = sum(p.numel() for p in patched_model.parameters())
+    new_rows = EXTENDED_VOCAB_SIZE - QWEN4_BASE_VOCAB_SIZE
+    vocab_effective = 2 * new_rows * int(text_cfg.hidden_size)
+    engram_params = sum(p.numel() for p in bio_engram.parameters()) if bio_engram is not None else 0
+    lora_params = sum(p.numel() for n, p in patched_model.named_parameters() if p.requires_grad and "lora_" in n)
+    param_counts = {
+        "total_params": total_params,
+        "trainable_effective_params": vocab_effective + engram_params + lora_params,
+        "trainable_vocab_new_rows_params": vocab_effective,
+        "trainable_bio_engram_params": engram_params,
+        "trainable_lora_params": lora_params,
+    }
+    LOG.info(
+        "Patched Qwen4 for Phase 0 Group %s | effective_trainable=%.2fM (vocab=%.2fM, bio_engram=%.2fM, lora=%.2fM)",
+        group,
+        param_counts["trainable_effective_params"] / 1e6,
+        vocab_effective / 1e6,
+        engram_params / 1e6,
+        lora_params / 1e6,
+    )
+
+    return Phase0PatchedBundle(
+        model=patched_model,
+        group=group,
+        ple_wrapper=ple_wrapper,
+        bio_engram=bio_engram,
+        embed_tokens=new_embed,
+        lm_head=new_lm_head,
+        hooks=hooks,
+        param_counts=param_counts,
+    )
+
+
+def build_tiny_qwen4_for_smoke_test(
+    *,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    hidden_size: int = 256,
+    num_experts: int = 8,
+    seed: int = 42,
+) -> nn.Module:
+    """
+    Instantiate a genuine 4-layer `Qwen4MoeForConditionalGeneration` (3x Gated DeltaNet +
+    1x QSA Full Attention, 4-stream HC, real `layers[1].ple`, real 248,320 base vocab)
+    sized to run fast on a single 24 GB GPU (e.g. RTX 5090 Laptop) or CPU for CI & smoke tests.
+    """
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+
+    torch.manual_seed(seed)
+    cfg = Qwen4MoeConfig(
+        text_config={
+            "vocab_size": QWEN4_BASE_VOCAB_SIZE,
+            "hidden_size": hidden_size,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10_000_000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [3, 3, 2],
+            },
+            "hc_count": 4,
+            "hc_lowrank": 64,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 32,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 32,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "num_experts": num_experts,
+            "num_experts_per_tok": 2,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": hidden_size,
+            "heads_per_ngram": 4,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 256,
+            "make_ngram_vocab_size_divisible_by": 64,
+            "indexer_budget": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": 32,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 2,
+            "eos_token_id": 248044,
+            "bos_token_id": 248044,
+            "tie_word_embeddings": False,
+            "use_cache": False,
+        },
+        vision_config={
+            "depth": 2,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "out_hidden_size": hidden_size,
+        },
+        tie_word_embeddings=False,
+    )
+    return Qwen4MoeForConditionalGeneration(cfg).to(device=device, dtype=dtype)
+
+
+def load_qwen4_base_model(
+    model_dir: str | Path,
+    *,
+    device_map: str | dict[str, Any] = "auto",
+    dtype: torch.dtype = torch.bfloat16,
+) -> nn.Module:
+    """
+    Load `Qwen4-35B-A3B-FP8` (or BF16) with native `_no_placement_params` keeping the
+    20.5B text PLE table (`layers[1].ple.ple_embedding.ngram_embedding`) in Host CPU RAM.
+
+    Preflights CUDA compute capability so users get a clear diagnostic if running FP8 on
+    SM < 8.9 (e.g. A100 SM 8.0 triggers BF16 dequantization; Colab H100 SM 9.0 runs native FP8).
+    """
+    from transformers import Qwen4MoeForConditionalGeneration
+
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(0)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        LOG.info(
+            "CUDA device 0: %s (SM %d.%d, %.1f GiB VRAM)",
+            torch.cuda.get_device_name(0),
+            major,
+            minor,
+            vram_gb,
+        )
+        if (major, minor) < (8, 9):
+            LOG.warning(
+                "GPU SM %d.%d < 8.9: transformers FineGrainedFP8 will dequantize FP8 experts to BF16 "
+                "(~70 GB weights alone!). On Colab, please select **H100 80GB High-RAM (SM 9.0)** "
+                "for native FP8 training.",
+                major,
+                minor,
+            )
+
+    model = Qwen4MoeForConditionalGeneration.from_pretrained(
+        str(model_dir),
+        device_map=device_map,
+        dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    ple_w = model.model.language_model.layers[1].ple.ple_embedding.ngram_embedding.weight
+    LOG.info(
+        "Loaded Qwen4 base model | text PLE table device=%s dtype=%s shape=%s",
+        ple_w.device,
+        ple_w.dtype,
+        tuple(ple_w.shape),
+    )
+    return model
 
 
 class CPUOffloadFP8TextEngram(nn.Module):
@@ -234,7 +709,12 @@ class CPUOffloadFP8TextEngram(nn.Module):
         )
 
     @torch.no_grad()
-    def gather_flat_indices(self, flat_indices: torch.Tensor, target_device: torch.device, target_dtype: torch.dtype) -> torch.Tensor:
+    def gather_flat_indices(
+        self,
+        flat_indices: torch.Tensor,
+        target_device: torch.device,
+        target_dtype: torch.dtype,
+    ) -> torch.Tensor:
         """
         Gather FP8 rows from CPU shards for arbitrary global row indices `[...]` and
         dequantize with `weight_scale`, transferring ONLY the tiny gathered batch to `target_device`.
@@ -264,7 +744,7 @@ def extract_trainable_delta(
     base_vocab_size: int = QWEN4_BASE_VOCAB_SIZE,
 ) -> dict[str, torch.Tensor]:
     """
-    Collect ONLY trainable parameters into a compact state dict (~1.5-2.2 GB instead of 57B).
+    Collect ONLY trainable parameters into a compact state dict (~0.6-1.5 GB instead of 57B).
     For expanded `embed_tokens` and `lm_head`, stores ONLY the new slice `[base_vocab_size:]`.
     """
     delta: dict[str, torch.Tensor] = {}
