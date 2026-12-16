@@ -55,10 +55,11 @@ flowchart LR
 | [docs/03-data-and-evaluation.md](docs/03-data-and-evaluation.md) | DNA / AA / 小分子单模态数据集、跨模态中心法则与药理学桥接数据集、全维度评测基准与防遗忘红线 |
 | [docs/04-compute-budget-and-ops.md](docs/04-compute-budget-and-ops.md) | Colab Compute Credit（Phase 0–1）与 Modal H200/B200（Phase 1–4）精准成本模型、三档总预算与容灾运维规范 |
 | [docs/05-assets-manifest.md](docs/05-assets-manifest.md) | 经过核验的 Phase 0 / Phase 1 模型与数据集精确 HF ID 清单、分片防爆盘策略与 `tmux` 自动下载脚本说明 |
+| [docs/adr/README.md](docs/adr/README.md) | **Architecture Decision Records (ADR-001 ~ ADR-005)**：给协作者与 AI Agent 的实测排雷经验库（PLE 隔离、AdamW 冻结行防衰减、H100 SM≥8.9 约束、FineDNA 切分与下载、Colab CLI 无头运行规范） |
 
 ---
 
-## 核心代码模块（Phase 0 基础设施已落地并通过单测）
+## 核心代码模块（Phase 0 基础设施与消融管线已落地并通过 25 项测试）
 
 | 模块 | 说明 |
 | :--- | :--- |
@@ -66,11 +67,14 @@ flowchart LR
 | [src/tumbleweed/tokenizer_bio.py](src/tumbleweed/tokenizer_bio.py) | 基于 Qwen4 `tiktoken.model` 与 `Qwen4ChatEncoder` 的模态定界混合分词器（自然语言零污染、DNA 抗移码随机相位增强、无损 SMILES 括号拆解） |
 | [src/tumbleweed/bio_engram.py](src/tumbleweed/bio_engram.py) | 独立 Layer-2 **Canonical Bio-Engram**（DNA GPU $O(1)$ 反向互补归一化、AA 精确+约化双头哈希、Qwen4 四流 Hyper-Connection 门控、防打包串染膨胀卷积、Zero-Init 残差门控） |
 | [src/tumbleweed/projectors.py](src/tumbleweed/projectors.py) | 三模态统一 Perceiver Resampler Projector + 独立 RMSNorm/Scale 校准 + `<|dna_pad|>`/`<|aa_pad|>`/`<|mol_pad|>` 占位符注入 |
-| [src/tumbleweed/qwen4_patch.py](src/tumbleweed/qwen4_patch.py) | `embed_tokens`/`lm_head` 子词均值初始化与原词表梯度锁、`layers.1.ple` 文本 Engram Bypass、128 分片 FP8 Host RAM Offload、轻量增量 Checkpoint 读写 |
+| [src/tumbleweed/qwen4_patch.py](src/tumbleweed/qwen4_patch.py) | `embed_tokens`/`lm_head` 子词均值初始化与原词表位级锁、`layers.1.ple` 双向防泄漏 Bypass、A/B/C 消融一键注入、128 分片 FP8 Host RAM Offload、轻量增量 Checkpoint 读写 |
+| [src/tumbleweed/data_phase0.py](src/tumbleweed/data_phase0.py) | FineDNA 标签标准化、9 个基因组域分层零泄漏切分、`doc_ids` 打包隔离与 Gate 0 固定评估集（含精确 6-mer 反向互补配对） |
+| [src/tumbleweed/phase0_trainer.py](src/tumbleweed/phase0_trainer.py) / [scripts/train_phase0_ablation.py](scripts/train_phase0_ablation.py) | Phase 0 A/B/C 消融训练核心与 CLI（分块 FP32 Cross-Entropy、SwanLab 跟踪、20 分钟定时增量保存、Drive/HF 同步与断点续训） |
+| [notebooks/phase0_colab_ablation.ipynb](notebooks/phase0_colab_ablation.ipynb) | Colab H100 80GB High-RAM 消融 Notebook（同时兼容网页版与 `colab` CLI 无头运行） |
 | [src/tumbleweed/tracking.py](src/tumbleweed/tracking.py) | **SwanLab** 默认训练追踪封装（支持 `SWANLAB_API_KEY` / `swanlab login`，自动上报 Bio-Engram 门控与三模态 Projector 缩放监控） |
 
 ```bash
-# 运行全部本地单元测试（18 passed）
+# 运行全部本地单元测试与 RTX 5090 端到端烟雾测试（25 passed）
 .venv/bin/pytest -v
 ```
 
