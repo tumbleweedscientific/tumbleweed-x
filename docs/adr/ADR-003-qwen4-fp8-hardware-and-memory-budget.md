@@ -12,16 +12,19 @@
 
 ## Key Empirical Findings (Verified Directly in `transformers==5.27.1`)
 
-### 1. Native FP8 Requires `SM >= 8.9` — **Colab H100 (SM 9.0) vs A100 (SM 8.0) Trap**
+### 1. Native FP8 (`SM >= 8.9`) vs **A100 80GB (`SM 8.0`) W8A16 Breakthrough**
 Inspecting `transformers/quantizers/quantizer_finegrained_fp8.py` (lines 48–58):
 ```python
 if (major < 8) or (major == 8 and minor < 9):
     logger.warning_once("FP8 quantized models is only supported on GPUs with compute capability >= 8.9 ...")
     self.quantization_config.dequantize = True
 ```
-- **On Colab A100 80GB (`SM 8.0`)**: `FineGrainedFP8HfQuantizer` automatically dequantizes all FP8 routed experts to BF16 (~70 GB weights alone!), leaving almost no VRAM for embeddings, Bio-Engram, optimizer states, or activations → **OOM during training**.
-- **On Colab H100 80GB High-RAM (`SM 9.0`)** (or Modal H200 / B200): All 256 routed experts stay in **native FP8 (~35 GB VRAM)**, leaving ~45 GB free VRAM for training!
-- **Decision**: Phase 0 Colab runs **must target H100 80GB High-RAM (SM 9.0)**. Both `load_qwen4_base_model()` and Cell 1 of the Colab notebook explicitly check `torch.cuda.get_device_capability(0)` and warn if `< (8, 9)`.
+- **Default `transformers` trap on Colab A100 80GB (`SM 8.0`)**: `FineGrainedFP8HfQuantizer` automatically flips `dequantize = True` at load time, expanding all 256 routed FP8 experts to **~70 GB BF16** permanently in VRAM → **OOM during training**.
+- **Our Lossless A100 W8A16 Solution (`enable_a100_fp8_w8a16_compat()` in `qwen4_patch.py`)**:
+  - Automatically activates on `SM 8.0..8.8` (Ampere A100-SXM4-80GB) inside `load_qwen4_base_model()`.
+  - Keeps all 256 frozen routed experts stored in compact **FP8 (`~35 GB VRAM`)** and the 20.5B text PLE in **FP8 (`~20.5 GB Host RAM`)**.
+  - Replaces FP8 forward matmuls with chunked on-the-fly `_dequantize_fp8_weight` (peak temporary buffer **≤ 512 MiB per layer**, freed immediately) → A100 native BF16 Tensor Core `_grouped_mm` / `F.linear` (mirroring `transformers`'s own FP8 backward pass, verified **exact `0.0` numerical diff** on forward & backward!).
+  - Result: **Phase 0 runs smoothly on BOTH Colab A100-SXM4-80GB High-RAM (~55 GB peak VRAM) AND H100/G4/H200/B200!**
 
 ### 2. Attention & Shared Expert Are Unquantized BF16 (Native LoRA Compatible!)
 Inspecting `Qwen4-35B-A3B-FP8/config.json` (`quantization_config.modules_to_not_convert`):

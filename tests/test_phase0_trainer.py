@@ -283,3 +283,53 @@ def test_end_to_end_phase0_smoke_run_and_resume(tmp_path: Path) -> None:
     assert summary2["tokens_seen"] == summary1["tokens_seen"] * 2
     saved = json.loads((out_dir_resumed / "phase0_summary.json").read_text(encoding="utf-8"))
     assert saved["step0_text_ppl"] == pytest.approx(summary1["step0_text_ppl"])
+
+
+def test_a100_w8a16_chunked_fp8_experts_matches_bf16_reference() -> None:
+    """Verify A100 SM 8.0 W8A16 chunked FP8 grouped_mm + linear forward/backward matches exact BF16."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FP8 W8A16 verification")
+
+    from transformers.integrations import finegrained_fp8 as f8
+    from tumbleweed.qwen4_patch import enable_a100_fp8_w8a16_compat
+
+    # Force multi-chunk execution (E=8, each expert 256x256 BF16 = 128 KiB -> budget 300 KiB => chunk=2)
+    E, out_d, in_d = 8, 256, 256
+    enable_a100_fp8_w8a16_compat(dequant_budget_bytes=300 * 1024)
+
+    torch.manual_seed(11)
+    w_fp8 = (torch.randn(E, out_d, in_d, device="cuda", dtype=torch.bfloat16) * 0.1).to(torch.float8_e4m3fn)
+    scale = torch.rand(E, out_d // 128, in_d // 128, device="cuda", dtype=torch.float32) * 0.5 + 0.1
+    counts = torch.tensor([0, 3, 0, 2, 5, 0, 1, 4], device="cuda", dtype=torch.int32)
+    offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
+
+    x_ref = torch.randn(int(counts.sum()), in_d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x_w8 = x_ref.detach().clone().requires_grad_(True)
+
+    # Exact BF16 reference
+    w_deq = f8._dequantize_fp8_weight(w_fp8, scale, [128, 128], torch.bfloat16)
+    outs = []
+    start = 0
+    for e, cnt in enumerate(counts.tolist()):
+        if cnt > 0:
+            outs.append(F.linear(x_ref[start : start + cnt], w_deq[e]))
+            start += cnt
+    y_ref = torch.cat(outs, dim=0)
+    y_ref.pow(2).sum().backward()
+
+    # Patched W8A16 FP8GroupedMatmulFunction (both forward and backward chunked!)
+    y_w8 = f8.FP8GroupedMatmulFunction.apply(x_w8, w_fp8, scale, offsets, counts, [128, 128])
+    y_w8.pow(2).sum().backward()
+
+    assert torch.allclose(y_w8, y_ref, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(x_w8.grad, x_ref.grad, atol=1e-2, rtol=1e-2)
+
+    # Also verify W8A16 FP8LinearFunction
+    x_lin_ref = torch.randn(4, in_d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x_lin_w8 = x_lin_ref.detach().clone().requires_grad_(True)
+    yl_ref = F.linear(x_lin_ref, w_deq[0])
+    yl_ref.sum().backward()
+    yl_w8 = f8.FP8LinearFunction.apply(x_lin_w8, w_fp8[0], scale[0], [128, 128], None, None, False)
+    yl_w8.sum().backward()
+    assert torch.allclose(yl_w8, yl_ref, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(x_lin_w8.grad, x_lin_ref.grad, atol=1e-3, rtol=1e-3)

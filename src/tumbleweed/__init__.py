@@ -20,6 +20,7 @@ from .qwen4_patch import (
     TextEngramBypassAndBioEngram,
     bio_doc_ids_context,
     build_tiny_qwen4_for_smoke_test,
+    enable_a100_fp8_w8a16_compat,
     expand_embeddings_and_lm_head,
     extract_trainable_delta,
     load_qwen4_base_model,

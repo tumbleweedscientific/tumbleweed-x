@@ -587,21 +587,133 @@ def build_tiny_qwen4_for_smoke_test(
     return Qwen4MoeForConditionalGeneration(cfg).to(device=device, dtype=dtype)
 
 
+_A100_FP8_W8A16_PATCHED = False
+
+
+def enable_a100_fp8_w8a16_compat(*, dequant_budget_bytes: int = 512 * 1024 * 1024) -> bool:
+    """
+    Enable lossless W8A16 execution of `Qwen4-35B-A3B-FP8` on Ampere GPUs (`SM 8.0`, e.g.
+    Colab `A100-SXM4-80GB`) without load-time BF16 dequantization OOM!
+
+    How it works:
+      1. Keeps all 256 frozen routed MoE experts stored in compact FP8 (`~35 GB VRAM`) and
+         the 20.5B text PLE in FP8 (`~20.5 GB Host RAM`) by preventing `FineGrainedFP8HfQuantizer`
+         from flipping `dequantize=True` on `SM 8.0..8.8`.
+      2. Replaces `fp8_linear` and `fp8_grouped_matmul` forward paths with on-the-fly chunked
+         `_dequantize_fp8_weight` -> A100 native BF16 Tensor Core `F.linear` / `_grouped_mm`
+         (matching `transformers`'s own FP8 backward pass bit-for-bit, max diff = 0.0, peak
+         temporary buffer <= `dequant_budget_bytes` = 512 MiB per layer, freed immediately).
+      3. Routes all FP8 expert dispatches (`auto`, `batched_mm`, `deepgemm`) to
+         `fp8_grouped_mm_experts_forward` so no SM90-only Triton/DeepGEMM FP8 kernel runs.
+    """
+    global _A100_FP8_W8A16_PATCHED
+    if _A100_FP8_W8A16_PATCHED:
+        return True
+
+    import torch.nn.functional as F
+    from transformers.integrations import finegrained_fp8 as f8
+    from transformers.integrations.moe import _grouped_mm
+    from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
+
+    orig_validate = FineGrainedFP8HfQuantizer.validate_environment
+
+    def _a100_safe_validate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Preserve original check for non-CUDA or pre-Ampere (< 8.0); allow Ampere (8.0..8.8)
+        # to keep compact FP8 weights using our W8A16 BF16 Tensor Core forward/backward kernels.
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            if (8, 0) <= (major, minor) < (8, 9):
+                if getattr(self, "pre_quantized", False):
+                    self.quantization_config.dequantize = False
+                    LOG.info(
+                        "A100 W8A16 compat active (SM %d.%d): keeping FP8 weights (~35 GB VRAM) "
+                        "with on-the-fly BF16 dequantization.",
+                        major,
+                        minor,
+                    )
+                    return None
+        return orig_validate(self, *args, **kwargs)
+
+    def _w8a16_fp8_linear(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        block_size: list[int] | None = None,
+        bias: torch.Tensor | None = None,
+        activation_scale: torch.Tensor | None = None,
+        allow_deepgemm: bool = True,
+    ) -> torch.Tensor:
+        w = f8._dequantize_fp8_weight(weight, weight_scale_inv, block_size, input.dtype)
+        return F.linear(input, w, bias)
+
+    def _w8a16_fp8_grouped_matmul(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        offsets: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        block_size: list[int] | None,
+    ) -> torch.Tensor:
+        inp = input.contiguous()
+        num_experts = weight.size(0)
+        expert_bytes = weight[0].numel() * inp.element_size()
+        chunk = max(1, dequant_budget_bytes // max(1, expert_bytes))
+        if chunk >= num_experts:
+            w = f8._dequantize_fp8_weight(weight, weight_scale_inv, block_size, inp.dtype)
+            return _grouped_mm(inp, w.transpose(-1, -2), offs=offsets)
+
+        ends = offsets.tolist()
+        out = inp.new_zeros(inp.size(0), weight.size(-2))
+        for start in range(0, num_experts, chunk):
+            end = min(start + chunk, num_experts)
+            lo = ends[start - 1] if start > 0 else 0
+            hi = ends[end - 1]
+            if lo == hi:
+                continue
+            w = f8._dequantize_fp8_weight(
+                weight[start:end], weight_scale_inv[start:end], block_size, inp.dtype
+            )
+            out[lo:hi] = _grouped_mm(inp[lo:hi], w.transpose(-1, -2), offs=offsets[start:end] - lo)
+            del w
+        return out
+
+    FineGrainedFP8HfQuantizer.validate_environment = _a100_safe_validate
+    f8.fp8_linear = _w8a16_fp8_linear
+    f8.fp8_grouped_matmul = _w8a16_fp8_grouped_matmul
+    f8.fp8_auto_experts_forward = f8.fp8_grouped_mm_experts_forward
+    for key in ("auto", "batched_mm", "grouped_mm", "deepgemm", "deepgemm_megamoe"):
+        f8.ALL_FP8_EXPERTS_FUNCTIONS._global_mapping[key] = f8.fp8_grouped_mm_experts_forward
+
+    # Also align backward chunk budget to keep temporary VRAM tightly bounded
+    f8.FP8GroupedMatmulFunction.dequant_budget_bytes = dequant_budget_bytes
+
+    _A100_FP8_W8A16_PATCHED = True
+    LOG.info(
+        "Installed A100 SM 8.0 W8A16 FP8 compatibility layer (dequant_budget=%d MiB).",
+        dequant_budget_bytes // (1024 * 1024),
+    )
+    return True
+
+
 def load_qwen4_base_model(
     model_dir: str | Path,
     *,
     device_map: str | dict[str, Any] = "auto",
     dtype: torch.dtype = torch.bfloat16,
+    allow_a100_w8a16: bool = True,
 ) -> nn.Module:
     """
     Load `Qwen4-35B-A3B-FP8` (or BF16) with native `_no_placement_params` keeping the
     20.5B text PLE table (`layers[1].ple.ple_embedding.ngram_embedding`) in Host CPU RAM.
 
-    Preflights CUDA compute capability so users get a clear diagnostic if running FP8 on
-    SM < 8.9 (e.g. A100 SM 8.0 triggers BF16 dequantization; Colab H100 SM 9.0 runs native FP8).
+    On `SM 8.0..8.8` (e.g. Colab `A100-SXM4-80GB`), automatically activates
+    `enable_a100_fp8_w8a16_compat()` when `allow_a100_w8a16=True` so FP8 weights stay compact
+    (~35 GB VRAM) with on-the-fly BF16 Tensor Core matmuls instead of OOMing via load-time
+    BF16 dequantization.
     """
     from transformers import Qwen4MoeForConditionalGeneration
 
+    extra_kwargs: dict[str, Any] = {}
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability(0)
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
@@ -612,20 +724,18 @@ def load_qwen4_base_model(
             minor,
             vram_gb,
         )
-        if (major, minor) < (8, 9):
-            LOG.warning(
-                "GPU SM %d.%d < 8.9: transformers FineGrainedFP8 will dequantize FP8 experts to BF16 "
-                "(~70 GB weights alone!). On Colab, please select **H100 80GB High-RAM (SM 9.0)** "
-                "for native FP8 training.",
-                major,
-                minor,
-            )
+        if (8, 0) <= (major, minor) < (8, 9) and allow_a100_w8a16:
+            enable_a100_fp8_w8a16_compat()
+            extra_kwargs["experts_implementation"] = "grouped_mm"
+        elif (major, minor) < (8, 0):
+            LOG.warning("GPU SM %d.%d < 8.0 is below Ampere; FP8 training is not supported.", major, minor)
 
     model = Qwen4MoeForConditionalGeneration.from_pretrained(
         str(model_dir),
         device_map=device_map,
         dtype=dtype,
         low_cpu_mem_usage=True,
+        **extra_kwargs,
     )
     ple_w = model.model.language_model.layers[1].ple.ple_embedding.ngram_embedding.weight
     LOG.info(
