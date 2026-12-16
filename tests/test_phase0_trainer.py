@@ -333,3 +333,21 @@ def test_a100_w8a16_chunked_fp8_experts_matches_bf16_reference() -> None:
     yl_w8.sum().backward()
     assert torch.allclose(yl_w8, yl_ref, atol=1e-3, rtol=1e-3)
     assert torch.allclose(x_lin_w8.grad, x_lin_ref.grad, atol=1e-3, rtol=1e-3)
+
+
+def test_colab_notebook_all_cells_valid_syntax() -> None:
+    """Guardrail: every Python cell passes ast.parse and every %%bash cell passes bash -n."""
+    import ast
+    import subprocess
+
+    nb_path = Path("notebooks/phase0_colab_ablation.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 8
+    for idx, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        if src.lstrip().startswith("%%bash"):
+            body = "\n".join(src.splitlines()[1:])
+            subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+        else:
+            ast.parse(src, filename=f"phase0_colab_cell_{idx}.py")
