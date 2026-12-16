@@ -81,7 +81,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 from datasets import get_dataset_config_names, load_dataset
-from huggingface_hub import snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from tqdm import tqdm
 
 
@@ -125,22 +125,69 @@ def mark_done(data_dir: Path, task_id: str, meta: dict | None = None) -> None:
     done_marker(data_dir, task_id).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += (Path(root) / fn).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
 def download_hf_model(
     repo_id: str,
     local_dir: Path,
     allow_patterns: list[str] | None = None,
     ignore_patterns: list[str] | None = None,
     max_workers: int = 8,
+    retries: int = 20,
 ) -> None:
     local_dir.mkdir(parents=True, exist_ok=True)
-    LOG.info("Downloading HF model %s -> %s", repo_id, local_dir)
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=str(local_dir),
-        allow_patterns=allow_patterns,
-        ignore_patterns=ignore_patterns,
-        max_workers=max_workers,
-    )
+    LOG.info("Downloading HF model %s -> %s (workers=%d)", repo_id, local_dir, max_workers)
+    last_err: Exception | None = None
+    consec_zero_progress = 0
+    attempt = 0
+    while consec_zero_progress < retries:
+        attempt += 1
+        before = _dir_bytes(local_dir)
+        try:
+            snapshot_download(
+                repo_id=repo_id,
+                local_dir=str(local_dir),
+                allow_patterns=allow_patterns,
+                ignore_patterns=ignore_patterns,
+                max_workers=max_workers,
+            )
+            return
+        except Exception as exc:
+            last_err = exc
+            after = _dir_bytes(local_dir)
+            delta_mb = (after - before) / (1024 * 1024)
+            if delta_mb >= 1.0:
+                consec_zero_progress = 0
+                wait = 5
+                LOG.warning(
+                    "HF snapshot_download transient error on %s after +%.1f MB progress (resetting retry counter): %s",
+                    repo_id,
+                    delta_mb,
+                    exc,
+                )
+            else:
+                consec_zero_progress += 1
+                wait = min(60, 5 * consec_zero_progress)
+                LOG.warning(
+                    "HF snapshot_download retry %d/%d (attempt #%d) for %s: %s (sleep %ds)",
+                    consec_zero_progress,
+                    retries,
+                    attempt,
+                    repo_id,
+                    exc,
+                    wait,
+                )
+            time.sleep(wait)
+    raise RuntimeError(f"HF snapshot_download failed after {retries} consecutive zero-progress retries for {repo_id}: {last_err}")
 
 
 def download_modelscope_model(
@@ -271,20 +318,30 @@ def download_hf_dataset_full(
     local_dir: Path,
     config_name: str | None = None,
     splits: list[str] | None = None,
+    retries: int = 6,
 ) -> None:
     local_dir.mkdir(parents=True, exist_ok=True)
     LOG.info("Downloading HF dataset %s (config=%s) -> %s", repo_id, config_name, local_dir)
-    try:
-        if config_name is not None:
-            ds_obj = load_dataset(repo_id, config_name)
-        else:
-            ds_obj = load_dataset(repo_id)
-    except Exception as exc:
-        if config_name is None and "Dataset scripts are no longer supported" in str(exc):
-            LOG.warning("Dataset %s uses legacy script; falling back to snapshot_download.", repo_id)
-            snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=str(local_dir), max_workers=6)
-            return
-        raise
+    ds_obj = None
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            if config_name is not None:
+                ds_obj = load_dataset(repo_id, config_name)
+            else:
+                ds_obj = load_dataset(repo_id)
+            break
+        except Exception as exc:
+            if config_name is None and "Dataset scripts are no longer supported" in str(exc):
+                LOG.warning("Dataset %s uses legacy script; falling back to snapshot_download.", repo_id)
+                snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=str(local_dir), max_workers=6)
+                return
+            last_err = exc
+            wait = min(45, 3 * attempt)
+            LOG.warning("HF load_dataset retry %d/%d for %s: %s (sleep %ds)", attempt, retries, repo_id, exc, wait)
+            time.sleep(wait)
+    if ds_obj is None:
+        raise RuntimeError(f"HF load_dataset failed after {retries} retries for {repo_id}: {last_err}")
 
     if hasattr(ds_obj, "keys"):
         target_splits = splits if splits else list(ds_obj.keys())
@@ -526,35 +583,184 @@ def task_fineweb_edu_200m(data_dir: Path) -> None:
 
 
 def task_finedna_mid_1_5b(data_dir: Path) -> None:
-    all_configs = get_dataset_config_names("HuggingFaceBio/FineDNA")
-    LOG.info("Discovered %d FineDNA configs: %s", len(all_configs), all_configs)
+    """
+    Download raw Parquet shards across FineDNA's 9 DNA/mRNA mid-training folders using
+    native Rust hf-xet (hf_hub_download), then slice locally to 1.5B DNA tokens (~9B bp).
+    Much faster and more resilient than HTTP-206 row-by-row streaming.
+    """
+    out_dir = data_dir / "datasets" / "phase0" / "finedna_mid_1.5b"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_raw_dir = out_dir / "_raw_cache"
+    tmp_raw_dir.mkdir(parents=True, exist_ok=True)
+    progress_file = out_dir / "progress.json"
 
-    mid_configs = [c for c in all_configs if c.startswith("mid_")]
-    dna_mid_configs = [
-        c
-        for c in mid_configs
-        if any(k in c.lower() for k in ("dna", "mrna", "genome", "genomic", "gene", "seq", "opengenome", "generator"))
+    target_tokens = 1_500_000_000
+    chars_per_token = 6.0  # 6-mer DNA tokenization (~6 bp/token)
+    rows_per_shard = 10_000
+
+    dna_folders = [
+        "mid/dna_eukaryote_fungi",
+        "mid/dna_eukaryote_protozoa",
+        "mid/dna_eukaryote_plant",
+        "mid/dna_eukaryote_invertebrate",
+        "mid/dna_eukaryote_vertebrate_mammalian",
+        "mid/dna_eukaryote_vertebrate_other",
+        "mid/dna_mrna",
+        "mid/dna_mrna_splice",
+        "mid/dna_prokaryote",
     ]
-    selected = dna_mid_configs if dna_mid_configs else (mid_configs if mid_configs else [all_configs[0]])
-    LOG.info("Selected FineDNA mid-training DNA configs (%d): %s", len(selected), selected)
 
-    # 6-mer tokenization ~= 6 base pairs per DNA token -> 1.5B DNA tokens ~= 9B bp
-    stream_hf_to_parquet_shards(
-        repo_id="HuggingFaceBio/FineDNA",
-        configs=selected,
-        out_dir=data_dir / "datasets" / "phase0" / "finedna_mid_1.5b",
-        target_tokens=1_500_000_000,
-        chars_per_token=6.0,
-        rows_per_shard=10_000,
+    tokens_so_far = 0
+    rows_so_far = 0
+    shard_idx = 0
+    used_raw_files: set[str] = set()
+    if progress_file.exists():
+        state = json.loads(progress_file.read_text(encoding="utf-8"))
+        tokens_so_far = int(state.get("tokens_so_far", 0))
+        rows_so_far = int(state.get("rows_so_far", 0))
+        shard_idx = int(state.get("shard_idx", 0))
+        used_raw_files = set(state.get("used_raw_files", []))
+        LOG.info(
+            "Resuming FineDNA fast-shard build from shard=%d, rows=%d, tokens=%d / %d",
+            shard_idx,
+            rows_so_far,
+            tokens_so_far,
+            target_tokens,
+        )
+
+    if tokens_so_far >= target_tokens:
+        shutil.rmtree(tmp_raw_dir, ignore_errors=True)
+        return
+
+    api = HfApi()
+    folder_files: dict[str, list[str]] = {}
+    for folder in dna_folders:
+        entries = list(api.list_repo_tree("HuggingFaceBio/FineDNA", path_in_repo=folder, repo_type="dataset"))
+        parquets = sorted(e.path for e in entries if getattr(e, "path", "").endswith(".parquet"))
+        if parquets:
+            folder_files[folder] = parquets
+            LOG.info("  %s: %d parquet shard(s) available", folder, len(parquets))
+
+    # If resuming after earlier streaming wrote shards from train-00000.parquet, start at file index 1
+    # when multiple shards exist to avoid duplicate rows, otherwise start at index 0.
+    start_file_idx = 1 if (shard_idx > 0 and not used_raw_files) else 0
+    buf: list[dict] = []
+
+    def flush_shard() -> None:
+        nonlocal shard_idx, buf
+        if not buf:
+            return
+        shard_path = out_dir / f"shard_{shard_idx:05d}.parquet"
+        tmp_path = out_dir / f"shard_{shard_idx:05d}.parquet.tmp"
+        pq.write_table(pa.Table.from_pylist(buf), tmp_path, compression="zstd")
+        tmp_path.replace(shard_path)
+        shard_idx += 1
+        buf = []
+        progress_file.write_text(
+            json.dumps(
+                {
+                    "repo_id": "HuggingFaceBio/FineDNA",
+                    "configs": list(folder_files.keys()),
+                    "tokens_so_far": tokens_so_far,
+                    "rows_so_far": rows_so_far,
+                    "shard_idx": shard_idx,
+                    "target_tokens": target_tokens,
+                    "used_raw_files": sorted(used_raw_files),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    # Round-robin across file_idx (1, 2, 3...) and the 9 DNA folders
+    max_rounds = max((len(v) for v in folder_files.values()), default=0)
+    round_indices = list(range(start_file_idx, max_rounds)) + (list(range(0, start_file_idx)) if start_file_idx > 0 else [])
+
+    for fidx in round_indices:
+        if tokens_so_far >= target_tokens:
+            break
+        for folder, parquets in folder_files.items():
+            if tokens_so_far >= target_tokens:
+                break
+            if fidx >= len(parquets):
+                continue
+            rel_path = parquets[fidx]
+            if rel_path in used_raw_files:
+                continue
+
+            cfg_name = folder.replace("/", "_")
+            LOG.info(
+                "Fetching raw FineDNA parquet via hf-xet: %s (progress %.2fB / 1.50B tok)",
+                rel_path,
+                tokens_so_far / 1e9,
+            )
+            local_pq = None
+            last_pq_err: Exception | None = None
+            for attempt in range(1, 6):
+                try:
+                    local_pq = hf_hub_download(
+                        repo_id="HuggingFaceBio/FineDNA",
+                        repo_type="dataset",
+                        filename=rel_path,
+                        local_dir=str(tmp_raw_dir),
+                    )
+                    break
+                except Exception as exc:
+                    last_pq_err = exc
+                    wait = min(45, 3 * attempt)
+                    LOG.warning("FineDNA hf_hub_download retry %d/5 for %s: %s (sleep %ds)", attempt, rel_path, exc, wait)
+                    time.sleep(wait)
+            if local_pq is None:
+                raise RuntimeError(f"Failed to download {rel_path}: {last_pq_err}")
+            pf = pq.ParquetFile(local_pq)
+            for batch in pf.iter_batches(batch_size=2048):
+                for row in batch.to_pylist():
+                    if tokens_so_far >= target_tokens:
+                        break
+                    text = _extract_text_for_length(row)
+                    if not text:
+                        continue
+                    est_toks = max(1, int(len(text) / chars_per_token))
+                    meta = {k: v for k, v in row.items() if v is not text}
+                    buf.append(
+                        {
+                            "source_config": cfg_name,
+                            "text": text,
+                            "meta_json": json.dumps(meta, ensure_ascii=False, default=str),
+                        }
+                    )
+                    rows_so_far += 1
+                    tokens_so_far += est_toks
+                    if len(buf) >= rows_per_shard:
+                        flush_shard()
+                if tokens_so_far >= target_tokens:
+                    break
+
+            used_raw_files.add(rel_path)
+            flush_shard()
+            # Delete processed raw file to keep disk lean
+            try:
+                Path(local_pq).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    flush_shard()
+    shutil.rmtree(tmp_raw_dir, ignore_errors=True)
+    LOG.info(
+        "Completed FineDNA fast-shard build -> %s: %d shards, %d rows, ~%d tokens",
+        out_dir,
+        shard_idx,
+        rows_so_far,
+        tokens_so_far,
     )
 
 
 def task_qwen4_35b_a3b_fp8(data_dir: Path) -> None:
     local_dir = data_dir / "models" / "base" / "Qwen4-35B-A3B-FP8"
-    source = os.environ.get("QWEN_SOURCE", "modelscope").lower()
+    source = os.environ.get("QWEN_SOURCE", "hf").lower()
     if source == "modelscope":
         try:
-            LOG.info("Trying ModelScope primary source for Qwen/Qwen4-35B-A3B-FP8 (auto-fallback to HF on failure)")
+            LOG.info("Trying ModelScope source for Qwen/Qwen4-35B-A3B-FP8 (auto-fallback to HF on failure)")
             download_modelscope_model(
                 repo_id="Qwen/Qwen4-35B-A3B-FP8",
                 local_dir=local_dir,
@@ -567,7 +773,8 @@ def task_qwen4_35b_a3b_fp8(data_dir: Path) -> None:
     download_hf_model(
         repo_id="Qwen/Qwen4-35B-A3B-FP8",
         local_dir=local_dir,
-        max_workers=8,
+        max_workers=4,
+        retries=30,
     )
 
 
@@ -712,8 +919,22 @@ for name in tox_names:
 
 print("[TDC] All TDC datasets downloaded successfully.", flush=True)
 """
-    # Run in an isolated uv environment (Python 3.11 for maximum PyTDC wheel compatibility)
-    cmd = [uv_bin, "run", "--python", "3.11", "--with", "PyTDC", "--with", "pyarrow", "python", "-c", tdc_script]
+    # Run in an isolated uv environment (Python 3.11 + setuptools<81 + pyarrow<19 for numpy 1.26 compatibility)
+    cmd = [
+        uv_bin,
+        "run",
+        "--python",
+        "3.11",
+        "--with",
+        "setuptools<81",
+        "--with",
+        "PyTDC",
+        "--with",
+        "pyarrow<19",
+        "python",
+        "-c",
+        tdc_script,
+    ]
     LOG.info("Running isolated PyTDC download via uv: %s", " ".join(cmd[:7]))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.stdout:
@@ -728,6 +949,8 @@ print("[TDC] All TDC datasets downloaded successfully.", flush=True)
 def task_uniprot_sprot(data_dir: Path) -> None:
     download_http_resumable(
         urls=[
+            "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
+            "https://ftp.expasy.org/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
             "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
         ],
         dest_path=data_dir / "datasets" / "phase1" / "uniprot" / "uniprot_sprot.fasta.gz",

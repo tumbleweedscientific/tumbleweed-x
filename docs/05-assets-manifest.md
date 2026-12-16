@@ -45,37 +45,37 @@ data/
 
 ---
 
-## 2. 精确资产对照表
+## 2. 精确资产对照表（已全部完成并实测校验，总计 **71.81 GiB / 77.11 GB**）
 
-### Phase 0（~62 GB）
-| Task ID | 资产标识 | 体积 | 拉取策略 |
+### Phase 0（合计 ~59.8 GiB）
+| Task ID | 资产标识 | 实测落盘体积 | 拉取策略 |
 | :--- | :--- | :---: | :--- |
-| `fineweb_edu_200m` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ~300 MB | `streaming=True`，截断至 ~200M 英文 tokens |
-| `finedna_mid_1_5b` | `HuggingFaceBio/FineDNA` (`mid_*` DNA 子集) | ~2.0 GB | 自动发现 DNA `mid_*` 配置，`streaming=True` 截断至 ~1.5B DNA tokens（6-mer 折算约 9B bp） |
-| `qwen4_35b_a3b_fp8` | `Qwen/Qwen4-35B-A3B-FP8`（55 文件） | **56.07 GB** | 优先走 **ModelScope**（国内阿里云 OSS 直连，省代理流量、支持 Range 断点续传与精确字节校验），失败自动无缝回退 Hugging Face `snapshot_download`（可用 `QWEN_SOURCE=hf` 强制走 HF） |
+| `fineweb_edu_200m` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | **334 MiB** | `streaming=True`，截断至 ~200M 英文 tokens |
+| `finedna_mid_1_5b` | `HuggingFaceBio/FineDNA`（9 个 `mid/dna_*` 子集） | **2.5 GiB** | `hf_hub_download` 拉取原始 Parquet 分片本地秒切至 1.5B DNA tokens |
+| `qwen4_35b_a3b_fp8` | `Qwen/Qwen4-35B-A3B-FP8`（55 文件 / 33 分片） | **57 GiB** | 默认 HF `snapshot_download`（建议配 `HF_HUB_DISABLE_XET=1` + 4 并发 + 进度感知重试）；可选 `QWEN_SOURCE=modelscope` |
 
-### Phase 1（~12 GB）
-| Task ID | 资产标识 / 地址 | 体积 | 说明 |
+### Phase 1（合计 ~12.0 GiB）
+| Task ID | 资产标识 / 地址 | 实测落盘体积 | 说明 |
 | :--- | :--- | :---: | :--- |
-| `encoder_nt_v2_500m` | `InstaDeepAI/nucleotide-transformer-v2-500m-multi-species` | ~1.0 GB | DNA 冻结编码器（全卡兼容） |
-| `encoder_esmc_600m` | `biohub/ESMC-600M` | ~1.2 GB | AA 蛋白冻结编码器（Transformers 原生） |
-| `encoder_unimol` | `dptech/Uni-Mol-Models` (`mol_pre_no_h*`, `pocket_pre*`, `*.dict.txt`) | ~200 MB | 小分子 2D+3D / 口袋冻结编码器 |
-| `finedna_sft_mix` | `HuggingFaceBio/FineDNA` (`sft_mix`) | ~400 MB | Carbon-X SFT 混合对话集（~204k） |
-| `finedna_rl_mix` | `HuggingFaceBio/FineDNA` (`rl_mix`) | ~150 MB | Carbon-X RL 可验证 Prompt（~98k） |
-| `wanglab_kegg` | `wanglab/kegg` | < 10 MB | BioReason KEGG 疾病通路机理集 |
-| `wanglab_vep_coding` | `wanglab/variant_effect_coding` | ~50 MB | BioReason 编码变异数据集 |
-| `wanglab_vep_non_snv` | `wanglab/variant_effect_non_snv` | ~50 MB | BioReason 非 SNV / Indel 数据集 |
-| `bioreason_pro_sft` | `wanglab/bioreason-pro-sft-reasoning-data` | ~400 MB | BioReason-Pro 蛋白机理 CoT 轨迹 |
-| `bioreason_pro_rl` | `wanglab/bioreason-pro-rl-reasoning-data` | ~17 MB | BioReason-Pro 蛋白 GO RL 集 |
-| `bioreason_pro_test` | `wanglab/bioreason-pro-test-data` | ~16 MB | BioReason-Pro 评测集（严禁用于训练） |
-| `mol_instructions` | `zjunlp/Mol-Instructions` | ~1.5 GB | 分子/蛋白/生物文本多任务指令集 |
-| `binding_affinity` | `jglaser/binding_affinity` | ~1 GB | BindingDB 整理版蛋白-配体结合亲和力 |
-| `tdc_datasets` | `PyTDC` (`BindingDB_Kd/Ki/IC50` + 11 个 ADMET 子集) | ~300 MB | 小分子 ADMET & 靶点结合可验证基准 |
-| `uniprot_sprot` | `https://ftp.uniprot.org/.../uniprot_sprot.fasta.gz` | ~95 MB | Swiss-Prot 人工审校蛋白 FASTA |
-| `clinvar_summary` | `https://ftp.ncbi.nlm.nih.gov/.../variant_summary.txt.gz` | ~300 MB | ClinVar 临床变异注释汇总 |
-| `pharmgkb_clinical` | `https://api.clinpgx.org/v1/download/file/data/clinicalAnnotations.zip` | ~20 MB | PharmGKB / ClinPGx 药物基因组学注释 |
-| `eval_lab_bench` | `futurehouse/lab-bench` | ~10 MB | 生物科学综合推理评测集 |
-| `eval_mmlu_pro` | `TIGER-Lab/MMLU-Pro` | ~15 MB | 通用能力防遗忘红线评测集 |
+| `encoder_nt_v2_500m` | `InstaDeepAI/nucleotide-transformer-v2-500m-multi-species` | **5.6 GiB** | DNA 冻结编码器（含 PyTorch + JAX 双份权重） |
+| `encoder_esmc_600m` | `biohub/ESMC-600M` | **2.2 GiB** | AA 蛋白冻结编码器（Transformers 原生） |
+| `encoder_unimol` | `dptech/Uni-Mol-Models` (`mol_pre_no_h*`, `pocket_pre*`, `*.dict.txt`) | **364 MiB** | 小分子 2D+3D / 口袋冻结编码器 |
+| `finedna_sft_mix` | `HuggingFaceBio/FineDNA` (`sft_mix`) | **542 MiB** | Carbon-X SFT 混合对话集（~204k） |
+| `finedna_rl_mix` | `HuggingFaceBio/FineDNA` (`rl_mix`) | **131 MiB** | Carbon-X RL 可验证 Prompt（~98k） |
+| `wanglab_kegg` | `wanglab/kegg` | **5.8 MiB** | BioReason KEGG 疾病通路机理集 |
+| `wanglab_vep_coding` | `wanglab/variant_effect_coding` | **108 MiB** | BioReason 编码变异数据集 |
+| `wanglab_vep_non_snv` | `wanglab/variant_effect_non_snv` | **62 MiB** | BioReason 非 SNV / Indel 数据集 |
+| `bioreason_pro_sft` | `wanglab/bioreason-pro-sft-reasoning-data` | **597 MiB** | BioReason-Pro 蛋白机理 CoT 轨迹 |
+| `bioreason_pro_rl` | `wanglab/bioreason-pro-rl-reasoning-data` | **16 MiB** | BioReason-Pro 蛋白 GO RL 集 |
+| `bioreason_pro_test` | `wanglab/bioreason-pro-test-data` | **15 MiB** | BioReason-Pro 评测集（严禁用于训练） |
+| `mol_instructions` | `zjunlp/Mol-Instructions` | **262 MiB** | 分子/蛋白/生物文本多任务指令集 |
+| `binding_affinity` | `jglaser/binding_affinity` | **1.2 GiB** | BindingDB 整理版蛋白-配体结合亲和力 |
+| `tdc_datasets` | `PyTDC` (`BindingDB_Kd/Ki/IC50` + 11 个 ADMET 子集) | **1.2 GiB** | 小分子 ADMET & 靶点结合可验证基准（隔离环境 `setuptools<81` + `pyarrow<19`） |
+| `uniprot_sprot` | EBI / Expasy / UniProt `uniprot_sprot.fasta.gz` | **90 MiB** | Swiss-Prot 人工审校蛋白 FASTA |
+| `clinvar_summary` | NCBI `variant_summary.txt.gz` | **439 MiB** | ClinVar 临床变异注释汇总 |
+| `pharmgkb_clinical` | ClinPGx / PharmGKB `clinicalAnnotations.zip` | **1.2 MiB** | PharmGKB / ClinPGx 药物基因组学注释 |
+| `eval_lab_bench` | `futurehouse/lab-bench` | **341 MiB** | 生物科学综合推理评测集 |
+| `eval_mmlu_pro` | `TIGER-Lab/MMLU-Pro` | **3.9 MiB** | 通用能力防遗忘红线评测集 |
 
 ---
 
