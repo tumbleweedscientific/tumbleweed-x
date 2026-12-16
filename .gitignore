@@ -12,8 +12,10 @@ checkpoints/
 outputs/
 logs/
 wandb/
+swanlog/
 runs/
 data/
+.pytest_cache/
 *.pt
 *.pth
 *.bin

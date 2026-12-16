@@ -58,6 +58,24 @@ flowchart LR
 
 ---
 
+## 核心代码模块（Phase 0 基础设施已落地并通过单测）
+
+| 模块 | 说明 |
+| :--- | :--- |
+| [src/tumbleweed/vocab_spec.py](src/tumbleweed/vocab_spec.py) | 精确词表分区规范（`248,320 → 254,080`，+32 Bio Special Tokens + 4,096 DNA 6-mer + 1,364 尾词 + 16 IUPAC + 32 单残基 AA + 160 无损原子级 SMILES + 60 对齐位） |
+| [src/tumbleweed/tokenizer_bio.py](src/tumbleweed/tokenizer_bio.py) | 基于 Qwen4 `tiktoken.model` 与 `Qwen4ChatEncoder` 的模态定界混合分词器（自然语言零污染、DNA 抗移码随机相位增强、无损 SMILES 括号拆解） |
+| [src/tumbleweed/bio_engram.py](src/tumbleweed/bio_engram.py) | 独立 Layer-2 **Canonical Bio-Engram**（DNA GPU $O(1)$ 反向互补归一化、AA 精确+约化双头哈希、Qwen4 四流 Hyper-Connection 门控、防打包串染膨胀卷积、Zero-Init 残差门控） |
+| [src/tumbleweed/projectors.py](src/tumbleweed/projectors.py) | 三模态统一 Perceiver Resampler Projector + 独立 RMSNorm/Scale 校准 + `<|dna_pad|>`/`<|aa_pad|>`/`<|mol_pad|>` 占位符注入 |
+| [src/tumbleweed/qwen4_patch.py](src/tumbleweed/qwen4_patch.py) | `embed_tokens`/`lm_head` 子词均值初始化与原词表梯度锁、`layers.1.ple` 文本 Engram Bypass、128 分片 FP8 Host RAM Offload、轻量增量 Checkpoint 读写 |
+| [src/tumbleweed/tracking.py](src/tumbleweed/tracking.py) | **SwanLab** 默认训练追踪封装（支持 `SWANLAB_API_KEY` / `swanlab login`，自动上报 Bio-Engram 门控与三模态 Projector 缩放监控） |
+
+```bash
+# 运行全部本地单元测试（18 passed）
+.venv/bin/pytest -v
+```
+
+---
+
 ## 五阶段路线与算力总览
 
 | 阶段 | 核心目标 | 主力算力平台 | 预期算力消耗 | 预估现金/点数 |

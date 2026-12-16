@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tumbleweed-x"
+version = "0.1.0"
+description = "Omni-Bio (DNA, AA, Small Molecule) vocabulary expansion, Canonical Bio-Engram, and BioReason adaptation for Qwen4-35B-A3B"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.6.0",
+    "tiktoken>=0.8.0",
+    "safetensors>=0.4.5",
+    "numpy>=1.26.0",
+    "pyarrow>=18.0.0",
+    "huggingface_hub>=0.27.0",
+    "datasets>=3.0.0",
+    "requests>=2.31.0",
+    "tqdm>=4.66.0",
+    "swanlab>=0.5.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "transformers>=5.0.0",
+    "peft>=0.14.0",
+    "accelerate>=1.3.0",
+    "hf-xet>=1.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
