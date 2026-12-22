@@ -236,8 +236,16 @@ def _load_ntv2_bare_esm_model(model_dir: Path) -> nn.Module:
     return model
 
 
+def _auto_amp_dtype(device: torch.device) -> torch.dtype:
+    """Use native BF16 on Ampere+ (SM >= 8.0) and FP16 Tensor Cores on Turing (e.g. T4 SM 7.5)."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability(device)
+        return torch.bfloat16 if major >= 8 else torch.float16
+    return torch.bfloat16
+
+
 class NTv2DNAEncoder:
-    """Frozen Nucleotide Transformer v2 500M encoder (`D=1024`, BF16, sliding window)."""
+    """Frozen Nucleotide Transformer v2 500M encoder (`D=1024`, autocast BF16/FP16, sliding window)."""
 
     hidden_size: int = 1024
 
@@ -245,20 +253,24 @@ class NTv2DNAEncoder:
         self,
         model_dir: str | Path,
         device: str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype | None = None,
         max_window_bp: int = 12000,
         window_stride_bp: int = 10800,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.device = torch.device(device)
-        self.dtype = dtype
+        self.amp_dtype = dtype if dtype is not None else _auto_amp_dtype(self.device)
+        # Keep FP32 LayerNorm weights when using FP16 autocast (T4 SM 7.5) because NT-v2 uses eps=1e-12
+        self.use_autocast = self.device.type == "cuda" and self.amp_dtype == torch.float16
+        weight_dtype = torch.float32 if self.use_autocast else self.amp_dtype
+        self.dtype = weight_dtype
         self.max_window_bp = max_window_bp
         self.window_stride_bp = window_stride_bp
 
         self.tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir), trust_remote_code=True)
         self.pad_id = int(self.tokenizer.pad_token_id)
         self.cls_id = int(self.tokenizer.cls_token_id)
-        self.model = _load_ntv2_bare_esm_model(self.model_dir).to(device=self.device, dtype=self.dtype).eval()
+        self.model = _load_ntv2_bare_esm_model(self.model_dir).to(device=self.device, dtype=weight_dtype).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
 
@@ -273,7 +285,11 @@ class NTv2DNAEncoder:
         )
         input_ids = enc["input_ids"].to(self.device, non_blocking=True)
         attn_mask = enc["attention_mask"].to(self.device, non_blocking=True)
-        out = self.model(input_ids=input_ids, attention_mask=attn_mask)
+        if self.use_autocast:
+            with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                out = self.model(input_ids=input_ids, attention_mask=attn_mask)
+        else:
+            out = self.model(input_ids=input_ids, attention_mask=attn_mask)
         hidden = out.last_hidden_state  # [B, T, 1024]
 
         results: list[torch.Tensor] = []
@@ -306,7 +322,11 @@ class NTv2DNAEncoder:
             enc = self.tokenizer(sub, return_tensors="pt", padding=True, truncation=True, max_length=2048)
             ids = enc["input_ids"].to(self.device)
             am = enc["attention_mask"].to(self.device)
-            h = self.model(input_ids=ids, attention_mask=am).last_hidden_state
+            if self.use_autocast:
+                with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                    h = self.model(input_ids=ids, attention_mask=am).last_hidden_state
+            else:
+                h = self.model(input_ids=ids, attention_mask=am).last_hidden_state
             vm = am.bool() & (ids != self.cls_id) & (ids != self.pad_id)
             for j in range(h.shape[0]):
                 chunk_embs.append((h[j, vm[j]] if vm[j].any() else h[j, :1]).float().cpu())
@@ -351,7 +371,7 @@ class NTv2DNAEncoder:
 
 
 class ESMCProteinEncoder:
-    """Frozen ESMC-600M protein encoder (`D=1152`, BF16, sliding window for ultra-long AA)."""
+    """Frozen ESMC-600M protein encoder (`D=1152`, auto BF16 on SM80+ / FP16 on T4, sliding window)."""
 
     hidden_size: int = 1152
 
@@ -359,13 +379,13 @@ class ESMCProteinEncoder:
         self,
         model_dir: str | Path,
         device: str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype | None = None,
         max_window_aa: int = 2044,
         window_stride_aa: int = 1536,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.device = torch.device(device)
-        self.dtype = dtype
+        self.dtype = dtype if dtype is not None else _auto_amp_dtype(self.device)
         self.max_window_aa = max_window_aa
         self.window_stride_aa = window_stride_aa
 
